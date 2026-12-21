@@ -73,20 +73,31 @@ re-parsed per tool call (see Behavior #4).
    (`_command_params`), not just the generated schema, so even a client that sends
    `follow` anyway gets it silently dropped before dispatch rather than reaching the
    callback -- defense in depth against exactly the hang this exists to prevent.
-3. **Schema generation**: Each parameter maps to a JSON Schema property keyed by
-   `param.type.name` (Click's own stable identifier — `"boolean"` / `"integer"` /
-   `"float"` / `"text"`), since Typer builds its commands from a vendored copy of
-   Click's parameter-type classes (`typer._click.types.*`, not `click.types.*`), so an
-   `isinstance` check against the real `click` module never matches. `multiple=True`
-   options and variadic (`nargs=-1`) arguments — e.g. `run`'s trailing `script_args`,
-   `exec`/`run`'s repeatable `--env` — map to a JSON `array` schema instead of a plain
-   string. `click.Choice` values populate `enum`; required parameters populate the
-   schema's top-level `required` list.
+3. **Schema generation**: Each parameter maps to a JSON Schema property. The JSON
+   type comes from one of two sources:
+
+   | Parameter | Source of the type | Mapping |
+   |---|---|---|
+   | Typer parameter (typer 0.29+) | the annotation in `param.type_descriptor`; for a list parameter, the element type of `List[X]` | `bool` → `"boolean"`, `int` → `"integer"`, `float` → `"number"`, anything else → `"string"` |
+   | Plain Click parameter | `param.type.name`, the name Click renders in `--help` | `"boolean"`, `"integer"`, `"float"` → `"number"`, anything else → `"string"` |
+
+   Typer parameters have no Click `type` attribute: typer 0.29 stores the
+   annotation in `type_descriptor` and validates values with pydantic. Typer also
+   builds its commands from a vendored copy of Click (`typer._click.*`), so an
+   `isinstance` check against the real `click` module never matches a Typer
+   parameter. `multiple=True` options and variadic (`nargs=-1`) arguments — e.g.
+   `run`'s trailing `script_args`, `exec`/`run`'s repeatable `--env` — map to a JSON
+   `array` schema instead of a plain string. Choices (a Typer Enum annotation, or a
+   `click.Choice`) populate `enum`; an Enum member is written as its value, in
+   `enum` and in `default`. Required parameters populate the schema's top-level
+   `required` list.
 4. **Dispatch**: `tools/call` invokes the target `click.Command`'s callback directly
    in-process via `Command.invoke(ctx)`, after building `kwargs` from the tool call's
-   arguments (converting/validating each value through the parameter's own
-   `param.type.convert`, and falling back to `param.get_default(ctx)` for omitted
-   optional arguments). This is deliberately **not** a synthesized-argv round trip
+   arguments. Each supplied value is converted and validated by the parameter's
+   `process_value(ctx, value)`: plain Click converts through `param.type`, and typer
+   0.29+ validates against the parameter's annotation, so a string `"1.5"` for a
+   `float` parameter arrives as `1.5`. An omitted optional argument gets
+   `param.get_default(ctx)`. This is deliberately **not** a synthesized-argv round trip
    through the group's `main()` — that would re-run the root `@app.callback()`, which
    sets `state.auth_provider`/`state.config_path` from `--auth`/`--config`, and with no
    global flags in a per-call argv those would silently reset to their Typer defaults
@@ -96,10 +107,14 @@ re-parsed per tool call (see Behavior #4).
    dispatch and returned as the tool result's text content. Commands report user-facing
    errors via `typer.echo(..., err=True)` before raising `typer.Exit` — stdout-only
    capture would silently drop the actual error message and return a bare exit code.
-6. **Error reporting**: A non-zero `typer.Exit`, a `click.ClickException` (e.g. a
-   missing required argument), or any other exception raised by the callback all result
-   in `CallToolResult(is_error=True)` with the captured output as the explanation,
-   rather than the stdio transport itself failing.
+6. **Error reporting**: A non-zero `typer.Exit`, a Click usage error, or any other
+   exception raised by the callback all result in `CallToolResult(is_error=True)` with
+   the captured output as the explanation, rather than the stdio transport itself
+   failing. A Click usage error is a `click.ClickException` (e.g. a missing required
+   argument) or a `typer.TyperException`, the base of typer's vendored Click
+   exceptions (e.g. `typer.BadParameter` for a value that fails validation). Its text
+   is `format_message()`, which names the offending parameter. Any other exception is
+   reported as `<ExceptionType>: <message>`, and its traceback is logged.
 
 ## Testing Strategy (TDD)
 
@@ -139,6 +154,18 @@ re-parsed per tool call (see Behavior #4).
 14. A minimal `@click.command()` with an `int` option, a flag, and a `multiple=True`
     option exercises schema generation and dispatch end to end without depending on any
     real subcommand's behavior.
+15. A synthetic Typer command with a string argument, a variadic argument, `int`,
+    `float` and `bool` options, a repeatable list option and an Enum option produces
+    the JSON types from Behavior #3, with the Enum's values in `enum` and `default`.
+16. A `tools/call` on that Typer command converts the string values `"3"` and `"1.5"`
+    to `3` and `1.5`, and omitted optional parameters receive their defaults.
+17. A value that fails validation (`"three"` for an `int`, `"green"` for the Enum)
+    returns `ok=False` with a message that names the parameter.
+
+### Dependency bound (`tests/test_dependency_pins.py`)
+18. The typer requirement in `pyproject.toml` admits the typer version locked in
+    `uv.lock`, and excludes typer versions before 0.29, whose parameters carry no
+    `type_descriptor`.
 
 ### Integration test (`integration/repro_mcp_server/test.sh`)
 Per the "Integration Testing" mandate in `AGENTS.md`, exercises the live protocol

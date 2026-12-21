@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import enum
+from typing import Annotated, List, Optional
 from unittest.mock import MagicMock, patch
 
 import click
 import pytest
+import typer
 import typer.main
 
 from colab_cli.cli import app
@@ -331,6 +334,122 @@ def test_synthetic_command_schema_and_dispatch():
     ok, text = invoke_command("sample", commands["sample"], {"count": 3, "tag": ["a", "b"]})
     assert ok is True
     assert text == "count=3 flag=False tags=['a', 'b']"
+
+
+# --- a synthetic Typer command: Typer parameters carry no Click `type` ------
+
+
+class _Colour(str, enum.Enum):
+    red = "red"
+    blue = "blue"
+
+
+_typer_sample_app = typer.Typer()
+
+
+@_typer_sample_app.command(name="typer-sample")
+def _typer_sample(
+    name: Annotated[str, typer.Argument(help="A positional string")],
+    extra: Annotated[Optional[List[str]], typer.Argument(help="Variadic strings")] = None,
+    count: Annotated[int, typer.Option(help="An integer")] = 1,
+    ratio: Annotated[float, typer.Option(help="A float")] = 0.5,
+    loud: Annotated[bool, typer.Option(help="A boolean flag")] = False,
+    tag: Annotated[Optional[List[str]], typer.Option(help="Repeatable string")] = None,
+    colour: Annotated[_Colour, typer.Option(help="An enum choice")] = _Colour.red,
+):
+    """A synthetic Typer command for schema and dispatch tests."""
+    typer.echo(
+        f"name={name!r} extra={extra!r} count={count!r} ratio={ratio!r} "
+        f"loud={loud!r} tag={tag!r} colour={colour.value!r}"
+    )
+
+
+_typer_sample_app.command(name="other")(lambda: None)
+
+
+@pytest.fixture(scope="module")
+def typer_sample_tool():
+    tools, commands = build_tools(typer.main.get_command(_typer_sample_app))
+    by_name = {t.name: t for t in tools}
+    name = "typer-sample"
+    return by_name[name], commands[name]
+
+
+def test_typer_parameters_get_json_schema_types_from_their_annotations(typer_sample_tool):
+    tool, _ = typer_sample_tool
+    props = tool.input_schema["properties"]
+
+    assert props["name"]["type"] == "string"
+    assert props["count"] == {"type": "integer", "description": "An integer", "default": 1}
+    assert props["ratio"]["type"] == "number"
+    assert props["loud"]["type"] == "boolean"
+    assert props["extra"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Variadic strings",
+    }
+    assert props["tag"]["type"] == "array"
+    assert props["tag"]["items"] == {"type": "string"}
+    assert tool.input_schema["required"] == ["name"]
+
+
+def test_typer_enum_parameter_schema_lists_the_enum_values(typer_sample_tool):
+    tool, _ = typer_sample_tool
+    colour = tool.input_schema["properties"]["colour"]
+
+    assert colour["type"] == "string"
+    assert colour["enum"] == ["red", "blue"]
+    assert colour["default"] == "red"
+    assert type(colour["default"]) is str
+
+
+def test_typer_tool_call_coerces_string_values_to_the_annotated_types(typer_sample_tool):
+    _, cmd = typer_sample_tool
+    ok, text = invoke_command(
+        "typer-sample",
+        cmd,
+        {
+            "name": "n",
+            "extra": ["x", "y"],
+            "count": "3",
+            "ratio": "1.5",
+            "loud": True,
+            "tag": ["a", "b"],
+            "colour": "blue",
+        },
+    )
+
+    assert ok is True, text
+    assert text == (
+        "name='n' extra=['x', 'y'] count=3 ratio=1.5 "
+        "loud=True tag=['a', 'b'] colour='blue'"
+    )
+
+
+def test_typer_tool_call_uses_defaults_for_omitted_optional_parameters(typer_sample_tool):
+    _, cmd = typer_sample_tool
+    ok, text = invoke_command("typer-sample", cmd, {"name": "n"})
+
+    assert ok is True, text
+    assert text == (
+        "name='n' extra=None count=1 ratio=0.5 loud=False tag=None colour='red'"
+    )
+
+
+def test_typer_tool_call_rejects_a_value_that_does_not_match_the_annotation(typer_sample_tool):
+    _, cmd = typer_sample_tool
+    ok, text = invoke_command("typer-sample", cmd, {"name": "n", "count": "three"})
+
+    assert ok is False
+    assert "count" in text
+
+
+def test_typer_tool_call_rejects_a_value_outside_the_enum(typer_sample_tool):
+    _, cmd = typer_sample_tool
+    ok, text = invoke_command("typer-sample", cmd, {"name": "n", "colour": "green"})
+
+    assert ok is False
+    assert "colour" in text
 
 
 def _job_store(tmp_path):
