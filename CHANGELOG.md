@@ -10,6 +10,16 @@ below corresponds to a tag of the same name.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-21
+
+### Fixed
+
+- **`mighty-colab mcp` starts again on a fresh install.** Version 0.8.1
+  installed typer 0.29, which no longer gives command parameters the Click
+  type that the MCP server reads to build its tool list. The server exited on
+  the client's first request with `'TyperArgument' object has no attribute
+  'type'`. The typer requirement is now `>=0.24.1,<0.29`. (#91)
+
 ## [0.8.1] - 2026-10-06
 
 ### Added
@@ -523,7 +533,8 @@ below corresponds to a tag of the same name.
 - The experimental `colab-mcp` git submodule, superseded by the hand-rolled
   MCP server above.
 
-[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.2...HEAD
+[0.8.2]: https://github.com/danbarua/mighty-colab/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/danbarua/mighty-colab/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/danbarua/mighty-colab/compare/v0.5.0...v0.8.0
 [0.5.0]: https://github.com/danbarua/mighty-colab/compare/v0.4.1...v0.5.0
