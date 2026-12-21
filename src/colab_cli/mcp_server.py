@@ -32,11 +32,12 @@ reset both to their defaults on every single call.
 
 import asyncio
 import contextlib
+import enum
 import io
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, get_args
 
 import click
 import typer
@@ -100,17 +101,52 @@ def _is_array_param(param: click.Parameter) -> bool:
     )
 
 
-_SCALAR_TYPES = {"boolean": "boolean", "integer": "integer", "float": "number"}
+# JSON Schema type for a plain Click parameter, keyed by `ParamType.name`
+# (the name Click renders in `--help`, e.g. `--timeout FLOAT`).
+_CLICK_SCALAR_TYPES = {"boolean": "boolean", "integer": "integer", "float": "number"}
+
+# JSON Schema type for a Typer parameter, keyed by the annotation of one value.
+# Lookup is by identity, so `bool` does not match `int`, and a `str` Enum
+# maps to "string" through the default.
+_ANNOTATION_SCALAR_TYPES: Dict[Any, str] = {bool: "boolean", int: "integer", float: "number"}
+
+
+def _type_descriptor(param: click.Parameter) -> Optional[Any]:
+    """The typer 0.29+ `TypeDescriptor` of a Typer parameter, or None for a
+    plain Click parameter.
+
+    Typer parameters have no Click `type` attribute: typer stores the
+    parameter's annotation in `type_descriptor` and validates values with
+    pydantic. Plain Click parameters keep `param.type`.
+    """
+    return getattr(param, "type_descriptor", None)
 
 
 def _scalar_type(param: click.Parameter) -> str:
-    # Typer vendors its own copy of Click's param-type classes
-    # (`typer._click.types.*`, not `click.types.*`), so `isinstance` checks
-    # against the real `click` module never match Typer-built commands.
-    # `ParamType.name` ("text"/"integer"/"float"/"boolean"/...) is the
-    # stable, public-facing identifier both hierarchies agree on -- it's
-    # what Click already renders into `--help` (e.g. `--timeout FLOAT`).
-    return _SCALAR_TYPES.get(param.type.name, "string")
+    descriptor = _type_descriptor(param)
+    if descriptor is None:
+        return _CLICK_SCALAR_TYPES.get(param.type.name, "string")
+    annotation = descriptor.validation_annotation
+    if descriptor.is_list:
+        # A list parameter's annotation is `List[X]`; the schema item type is X.
+        (annotation,) = get_args(annotation)
+    return _ANNOTATION_SCALAR_TYPES.get(annotation, "string")
+
+
+def _choices(param: click.Parameter) -> Optional[List[Any]]:
+    descriptor = _type_descriptor(param)
+    if descriptor is None:
+        choices = getattr(param.type, "choices", None)
+    else:
+        choices = descriptor.choices
+    if not choices:
+        return None
+    return [_json_value(c) for c in choices]
+
+
+def _json_value(value: Any) -> Any:
+    """An Enum member's value; any other value unchanged."""
+    return value.value if isinstance(value, enum.Enum) else value
 
 
 def _param_schema(param: click.Parameter) -> Dict[str, Any]:
@@ -127,15 +163,15 @@ def _param_schema(param: click.Parameter) -> Dict[str, Any]:
         {"type": "array", "items": {"type": item_type}} if is_array else {"type": item_type}
     )
 
-    choices = getattr(param.type, "choices", None)
+    choices = _choices(param)
     if choices:
         target = schema["items"] if is_array else schema
-        target["enum"] = list(choices)
+        target["enum"] = choices
 
     if param.help:
         schema["description"] = param.help
 
-    default = param.default
+    default = _json_value(param.default)
     if default is not None and not callable(default):
         if isinstance(default, (str, int, float, bool, list, dict)):
             schema["default"] = default
@@ -231,12 +267,11 @@ def _build_kwargs(
 
     for param in _command_params(cmd):
         if param.name in arguments:
-            value = arguments[param.name]
-            if _is_array_param(param):
-                value = [param.type.convert(v, param, ctx) for v in value]
-            else:
-                value = param.type.convert(value, param, ctx)
-            kwargs[param.name] = value
+            # `process_value` is Click's public conversion entry point. Plain
+            # Click converts through `param.type`; typer 0.29+ overrides it to
+            # validate against the parameter's annotation. Both raise
+            # `click.BadParameter` naming the parameter for an invalid value.
+            kwargs[param.name] = param.process_value(ctx, arguments[param.name])
         elif param.required:
             missing.append(param.name)
         else:
@@ -401,7 +436,11 @@ def run_tool(name: str, cmd: click.Command, arguments: Dict[str, Any]) -> ToolOu
     except typer.Exit as e:
         exit_code = e.exit_code
         ok = e.exit_code in (0, None)
-    except click.ClickException as e:
+    except (click.ClickException, typer.TyperException) as e:
+        # typer 0.29+ raises its own vendored Click exceptions (for example
+        # `typer.BadParameter` from a Typer parameter's validation), which do
+        # not subclass `click.ClickException`; `typer.TyperException` is their
+        # public base. `format_message` names the offending parameter.
         ok, failure = False, e.format_message()
     except Exception as e:  # noqa: BLE001 - returned to the caller, traceback logged
         _logger.exception("MCP tool %s raised", name)
