@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from colab_cli.common import _strip_ansi
 from colab_cli.cli import app
 from colab_cli.client import (
     Assignment,
@@ -791,5 +792,7 @@ def test_an_assign_timeout_below_one_second_is_rejected(mock_client, command, va
     result = runner.invoke(app, [*command, "--assign-timeout", value])
 
     assert result.exit_code == 2
-    assert "--assign-timeout" in result.output
+    # CI renders the usage error in color, and the escape codes split the
+    # option name; compare the text without them.
+    assert "--assign-timeout" in _strip_ansi(result.output)
     mock_client.assign.assert_not_called()
