@@ -54,6 +54,16 @@ def public_job_dns(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_log_setup(mocker):
+    """The root CLI callback calls `setup_logging`, which writes to the real
+    `~/.config/colab-cli/colab.log` and changes the mode of existing log
+    files. Tests that invoke the CLI must not touch the user's files;
+    `tests/test_setup_logging.py` calls `colab_cli.common.setup_logging`
+    directly, with HOME set to a temporary directory."""
+    mocker.patch("colab_cli.cli.setup_logging")
+
+
+@pytest.fixture(autouse=True)
 def mock_common_state(mocker, tmp_path):
     # Patch the state singleton in common.py
     mock_state = mocker.patch("colab_cli.common.state")

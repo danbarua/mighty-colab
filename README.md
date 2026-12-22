@@ -275,7 +275,7 @@ adds:
 | `adopt [ENDPOINT]` / `adopt --orphanage` | Recover runtimes created by another process or UI |
 | `reinstall` | Install packages and restart the kernel so cached imports really update |
 | `mcp` | Expose non-interactive CLI commands as MCP tools, with the `--json` envelope as structured content and job records as resources |
-| `--debug` | Opt into verbose client and transport diagnostics |
+| `--debug` | Opt into verbose client and transport diagnostics; credentials are masked in every log line, and `colab.log` is readable only by its owner |
 | `sync [--git-aware]` | Gzip a file tree before transfer; optionally retain sparse Git identity and selected worktree status |
 | `usage` | Compute-unit balance, hourly consumption and eligible accelerators, also as `--json`; each job envelope records the balance at provision and release |
 | `--no-keepalive` on `new`, `run`, `job apply` | Start no keep-alive daemon. Upstream states that Colab's backend now keeps runtimes alive based on kernel activity and active connections |
