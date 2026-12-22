@@ -17,6 +17,7 @@ import os
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from colab_cli.contents import CHUNK_SIZE, ContentsClient
 from requests import Response
 
@@ -293,3 +294,74 @@ def test_upload_file(mock_request, client, tmp_path):
             "chunk": 1,
         },
     )
+
+
+# Ported from googlecolab/google-colab-cli#335 and #347. Contents API
+# requests carry `colab-runtime-proxy-token` in the query string, and
+# requests quotes the full URL in its HTTPError and transport-error messages,
+# which the file commands print to the terminal.
+
+
+@patch("colab_cli.contents.requests.request")
+def test_http_error_omits_proxy_token_url(mock_request, client):
+    resp = Response()
+    resp.status_code = 403
+    resp.reason = "Forbidden"
+    resp.url = (
+        "https://fake-endpoint.colab.dev/api/contents/content/secret.txt"
+        "?authuser=0&colab-runtime-proxy-token=test-token"
+    )
+    mock_request.return_value = resp
+
+    with pytest.raises(requests.HTTPError) as exc_info:
+        client.list_dir("content/secret.txt")
+
+    err = exc_info.value
+    assert err.response is resp
+    assert err.__cause__ is None
+    assert "403" in str(err)
+    assert "Forbidden" in str(err)
+    assert "GET" in str(err)
+    assert "content/secret.txt" in str(err)
+    assert "test-token" not in str(err)
+    assert "colab-runtime-proxy-token" not in str(err)
+
+
+@patch("colab_cli.contents.requests.request")
+def test_transport_error_omits_proxy_token_url(mock_request, client):
+    req = requests.Request(
+        "GET",
+        "https://fake-endpoint.colab.dev/api/contents/content/secret.txt"
+        "?authuser=0&colab-runtime-proxy-token=test-token",
+    ).prepare()
+    mock_request.side_effect = requests.ConnectionError(
+        "HTTPSConnectionPool(host='fake-endpoint.colab.dev', port=443): "
+        "Max retries exceeded with url: /api/contents/content/secret.txt"
+        "?authuser=0&colab-runtime-proxy-token=test-token",
+        request=req,
+    )
+
+    with pytest.raises(requests.ConnectionError) as exc_info:
+        client.list_dir("content/secret.txt")
+
+    err = exc_info.value
+    assert err.request is req
+    assert err.__cause__ is None
+    assert "ConnectionError" in str(err)
+    assert "content/secret.txt" in str(err)
+    assert "test-token" not in str(err)
+    assert "colab-runtime-proxy-token" not in str(err)
+
+
+@patch("colab_cli.contents.requests.request")
+def test_read_timeout_keeps_its_type_for_callers_that_classify_timeouts(mock_request, client):
+    mock_request.side_effect = requests.exceptions.ReadTimeout(
+        "HTTPSConnectionPool(host='fake-endpoint.colab.dev', port=443): Read timed out. "
+        "(read timeout=30) url: /api/contents/a?colab-runtime-proxy-token=test-token"
+    )
+
+    with pytest.raises(requests.exceptions.ReadTimeout) as exc_info:
+        client.list_dir("a")
+
+    assert "test-token" not in str(exc_info.value)
+    assert "ReadTimeout" in str(exc_info.value)

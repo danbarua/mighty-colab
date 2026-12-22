@@ -64,6 +64,18 @@ File management on the Colab VM uses the Jupyter Contents API, with kernel-side 
 - **Base URL**: The backend URL obtained during session assignment.
 - **Proxy Token**: The `colab-runtime-proxy-token` is required for each request.
 - **Error Handling**: Handle 404 (not found) and 403 (unauthorized).
+- **Error messages omit the request URL.** The proxy token travels in the query string, and
+  `requests` quotes the full URL in its `HTTPError` and transport-error messages, which the file
+  commands print. `ContentsClient._request()` re-raises both with the method and the unquoted
+  path only:
+  - an HTTP error status raises `requests.HTTPError("HTTP <status> <reason> for <METHOD> <path>")`;
+  - a transport error (connection error, timeout, SSL error) raises the same exception type,
+    for example `ReadTimeout`, with the message `Request failed (<Type>) for <METHOD> <path>`, so
+    callers that classify by type still can.
+
+  Both keep the original `request` and `response` objects and drop the chained cause, whose
+  message carries the URL. The same change was made upstream in googlecolab/google-colab-cli#335
+  and #347.
 - **Large Files — fixed via chunked upload**: uploads well under 200MB in a single request could
   fail with a bare `500 Internal Server Error` from the Colab/Jupyter backend, most likely a
   request-body-size limit somewhere in the stack (proxy/gateway/tunnel), not a Contents-API-level
@@ -95,4 +107,6 @@ TDD is mandatory for all file management features.
 
 ### 2. Error Cases
 - **Test Case**: Verify 404 responses are correctly caught and presented as a "File not found" error to the user.
+- **Test Case**: Verify an HTTP 403 raises `HTTPError` naming the status, reason, method and path, with no proxy token and no `colab-runtime-proxy-token` parameter name in the message.
+- **Test Case**: Verify a `ConnectionError` and a `ReadTimeout` keep their exception type and carry no proxy token in the message.
 - **Test Case**: Verify correct handling of large file uploads exceeding API limits via kernel streaming.

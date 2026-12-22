@@ -55,7 +55,21 @@ class ContentsClient:
         request_kwargs = {"params": req_params, "json": json_data}
         if timeout is not None:
             request_kwargs["timeout"] = timeout
-        response = requests.request(method, url, **request_kwargs)
+        # The query string carries `colab-runtime-proxy-token`, and requests
+        # quotes the full URL in its exception messages, which the file
+        # commands print. Re-raise the same exception type with the method
+        # and the unquoted path only, keeping the request and response.
+        # Ported from googlecolab/google-colab-cli#347.
+        try:
+            response = requests.request(method, url, **request_kwargs)
+        except requests.RequestException as e:
+            msg = f"Request failed ({type(e).__name__}) for {method} {path}"
+            try:
+                raise type(e)(msg, request=e.request, response=e.response) from None
+            except TypeError:
+                raise requests.RequestException(
+                    msg, request=e.request, response=e.response
+                ) from None
 
         if get_status_code(response) == 404:
             raise FileNotFoundError(f"File or directory not found: {path}")
@@ -75,7 +89,20 @@ class ContentsClient:
                 response=response,
             )
 
-        response.raise_for_status()
+        # `raise_for_status` quotes `response.url`, which carries the proxy
+        # token. Report the status, reason, method and path instead.
+        # Ported from googlecolab/google-colab-cli#335.
+        try:
+            response.raise_for_status()
+        except requests.HTTPError as e:
+            status = get_status_code(response)
+            reason = getattr(response, "reason", None)
+            detail = f" {reason}" if isinstance(reason, str) and reason else ""
+            raise requests.HTTPError(
+                f"HTTP {status}{detail} for {method} {path}",
+                request=e.request,
+                response=e.response,
+            ) from None
 
         # DELETE doesn't return JSON
         if method == "DELETE":
