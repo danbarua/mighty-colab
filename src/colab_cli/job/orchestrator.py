@@ -491,7 +491,7 @@ class Orchestrator:
                 endpoint=res.endpoint,
                 variant=res.variant.name,
                 accelerator=granted,
-                machine_shape=getattr(res, "machine_shape", "STANDARD"),
+                machine_shape=_machine_shape_name(res),
             )
             # Endpoint must be durable before keep-alive or any later
             # fallible step: a crash here is recoverable from envelope.json.
@@ -1916,6 +1916,18 @@ def raw_verdict(result: dict) -> str:
     itself cannot be absorbed."""
     fields = ("schema_version", "workload", "exit_code", "signal", "offload", "phase")
     return " ".join(f"{name}={result.get(name)!r}" for name in fields if name in result)
+
+
+def _machine_shape_name(assignment) -> str:
+    """The machine shape as `SessionState` stores it ("STANDARD" or
+    "HIGH_RAM"). A tunnel assign response has no shape; a listed
+    assignment (the Colab API allocator's result) carries a `Shape`."""
+    from colab_cli.client import Shape
+
+    shape = getattr(assignment, "machine_shape", None)
+    if isinstance(shape, Shape):
+        return shape.name
+    return shape or Shape.STANDARD.name
 
 
 def _listed_endpoint(assignment) -> Optional[str]:

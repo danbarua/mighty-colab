@@ -2997,3 +2997,29 @@ def test_a_tunnel_allocation_leaves_the_allocator_fields_out_of_the_envelope(tmp
 
     dumped = json.loads(orch.env.model_dump_json())
     assert "allocator" not in dumped and "api_runtime" not in dumped
+
+
+def test_provision_stores_a_listed_assignment_like_a_tunnel_assignment(tmp_path):
+    """The API allocator returns a real ListedAssignment, whose variant and
+    machine shape are enums; the stored session must hold their names."""
+    from colab_cli.client import ListedAssignment
+
+    listed = ListedAssignment.model_validate(
+        {
+            "accelerator": "NONE",
+            "endpoint": "m-s-api",
+            "variant": 0,
+            "machineShape": 0,
+            "runtimeProxyInfo": {"token": "FAKE", "tokenExpiresInSeconds": 3600, "url": "https://u"},
+        }
+    )
+    ref = []
+    allocator = _RecordingAllocator(ref, result=listed)
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    orch.provision()
+
+    stored = orch.session_state
+    assert (stored.variant, stored.accelerator, stored.machine_shape) == ("DEFAULT", "NONE", "STANDARD")
