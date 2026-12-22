@@ -21,8 +21,14 @@ can be installed on one machine, so always invoke `mighty-colab`.
 - **Runtime**: `runtime.ColabRuntime` runs code on the VM's kernel through the
   vendored `jupyter-kernel-client` (`src/colab_cli/_vendor/`).
 - **Local state** (all under `~/.config/colab-cli/`, overridable with
-  `--config`):
-  - `sessions.json`: session records (`state.StateStore`);
+  `--config`). The directory is kept at mode 0700 and `token.json`,
+  `sessions.json` and `settings.json` at 0600 (`private_files.py`); an
+  existing directory or file with group or other access is changed, with a
+  WARNING. A sessions file placed elsewhere with `--config` is 0600, and the
+  mode of its directory is not changed:
+  - `token.json`: the OAuth refresh token, access token and client secret;
+  - `sessions.json`: session records, with each runtime proxy token
+    (`state.StateStore`);
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;

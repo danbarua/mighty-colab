@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+import os
+import stat
 from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
@@ -112,9 +115,16 @@ def test_get_credentials_valid_token(mock_deps):
     assert res == mock_deps["session"].return_value
 
 
-def test_get_credentials_expired_token_refresh(mock_deps):
+def test_get_credentials_expired_token_refresh(mock_deps, tmp_path, monkeypatch):
+    # A real token file, so the test checks what is written and its mode.
+    token_path = tmp_path / "colab-cli" / "token.json"
+    token_path.parent.mkdir()
+    token_path.write_text('{"token":"old"}')
+    os.chmod(token_path, 0o644)
+    monkeypatch.setattr("colab_cli.auth.TOKEN_CONFIG_PATH", str(token_path))
+
     def exists_side_effect(path):
-        return path in ["dummy_config.json", TOKEN_CONFIG_PATH]
+        return path in ["dummy_config.json", str(token_path)]
 
     mock_deps["exists"].side_effect = exists_side_effect
 
@@ -130,8 +140,33 @@ def test_get_credentials_expired_token_refresh(mock_deps):
         res = get_credentials("dummy_config.json", provider=AuthProvider.OAUTH2)
 
     mock_creds.refresh.assert_called_once()
-    m_open.assert_any_call(TOKEN_CONFIG_PATH, "w")
+    assert token_path.read_text() == '{"token":"refreshed"}'
+    assert stat.S_IMODE(os.stat(token_path).st_mode) == 0o600
     assert res == mock_deps["session"].return_value
+
+
+def test_an_existing_0644_token_file_is_restricted_when_it_is_loaded(
+    mock_deps, tmp_path, monkeypatch, caplog
+):
+    token_path = tmp_path / "colab-cli" / "token.json"
+    token_path.parent.mkdir()
+    token_path.write_text('{"token":"FAKE"}')
+    os.chmod(token_path, 0o644)
+    monkeypatch.setattr("colab_cli.auth.TOKEN_CONFIG_PATH", str(token_path))
+    mock_deps["exists"].side_effect = lambda path: path in [
+        "dummy_config.json",
+        str(token_path),
+    ]
+    mock_creds = MagicMock()
+    mock_creds.valid = True
+    mock_deps["creds_cls"].from_authorized_user_file.return_value = mock_creds
+
+    m_open = mock_open(read_data='{"web":{"client_id":"id"}}')
+    with caplog.at_level(logging.WARNING), patch("builtins.open", m_open):
+        get_credentials("dummy_config.json", provider=AuthProvider.OAUTH2)
+
+    assert stat.S_IMODE(os.stat(token_path).st_mode) == 0o600
+    assert str(token_path) in caplog.text and "0o644" in caplog.text
 
 
 def test_get_credentials_no_token(mock_deps, mocker):

@@ -27,6 +27,12 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 
+from colab_cli.private_files import (
+    ensure_private_dir,
+    open_private_for_write,
+    restrict_file_mode,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -167,8 +173,12 @@ def _get_google_auth_credentials(config_path: str) -> Credentials:
 
     creds = None
 
-    # Ensure config directory exists for the token file
-    os.makedirs(os.path.dirname(TOKEN_CONFIG_PATH), exist_ok=True)
+    # token.json holds the refresh token and client secret: keep its
+    # directory at 0700 and the file at 0600. An existing file is restricted
+    # here, on every load, because it is rewritten only when the token is
+    # refreshed or a new sign-in runs.
+    ensure_private_dir(os.path.dirname(TOKEN_CONFIG_PATH))
+    restrict_file_mode(TOKEN_CONFIG_PATH)
 
     if os.path.exists(TOKEN_CONFIG_PATH):
         try:
@@ -191,7 +201,7 @@ def _get_google_auth_credentials(config_path: str) -> Credentials:
 
         # Save the credentials for the next run
         try:
-            with open(TOKEN_CONFIG_PATH, "w") as token_file:
+            with open_private_for_write(TOKEN_CONFIG_PATH) as token_file:
                 token_file.write(creds.to_json())
         except Exception as e:
             logger.error(f"Failed to save token to {TOKEN_CONFIG_PATH}: {e}")

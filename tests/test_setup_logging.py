@@ -207,3 +207,20 @@ def test_a_log_file_whose_mode_cannot_be_changed_is_reported_and_logging_still_s
     assert "WARNING" in text
     assert str(_isolated_home) in text
     assert "Operation not permitted" in text
+
+
+def test_the_config_directory_is_created_0700_and_an_existing_0755_one_is_restricted(
+    _isolated_home,
+):
+    config_dir = _isolated_home.parent
+    setup_logging(log_to_stderr=False)
+    assert stat.S_IMODE(os.stat(config_dir).st_mode) == 0o700
+
+    os.chmod(config_dir, 0o755)
+    setup_logging(log_to_stderr=False)
+    logging.getLogger("t").info("after restrict")
+    _flush()
+
+    assert stat.S_IMODE(os.stat(config_dir).st_mode) == 0o700
+    text = _isolated_home.read_text()
+    assert f"Changed the mode of {config_dir} from 0o755 to 0o700" in text
