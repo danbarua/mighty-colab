@@ -11,7 +11,7 @@ records what changed and what each claim rests on.
 
 ### 2026-12-22: `job apply --allocator api` allocates through the Colab API
 
-On 2026-12-22 every `POST /tun/m/assign` for L4 and A100 returned HTTP 503 after about 30 s, while the Colab API's `create_runtime` allocated an L4. `--allocator api` creates the runtime through `POST /v1beta/runtimes` and then uses the tunnel assignment that the runtime also gets.
+On 2026-12-22 every `POST /tun/m/assign` for L4 and A100 returned HTTP 503 after about 30 s, while the Colab API's `create_runtime` allocated an L4. `--allocator api` creates the runtime through `POST /v1beta/runtimes` and then uses the tunnel assignment that the runtime also gets. (PR #98)
 
 Live CPU probe on 2026-12-22, with a runtime created through the REST API and then released:
 
