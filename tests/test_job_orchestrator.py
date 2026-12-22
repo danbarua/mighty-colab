@@ -2925,3 +2925,75 @@ def test_a_timed_out_assign_hints_at_a_longer_assign_timeout(tmp_path):
         orch.provision()
 
     assert any("--assign-timeout" in h and "45" in h for h in exc.value.hints)
+
+
+class _RecordingAllocator:
+    """An API allocator that records its calls and what the envelope held
+    when the runtime name was reported."""
+
+    def __init__(self, orch_ref, result=None, error=None):
+        self.orch_ref = orch_ref
+        self.result = result
+        self.error = error
+        self.calls = []
+        self.envelope_at_request = None
+
+    def assign(self, tunnel_client, **kw):
+        self.calls.append((tunnel_client, kw))
+        kw["on_requested"]("runtimes/mc-test")
+        orch = self.orch_ref[0]
+        self.envelope_at_request = orch.store.read_envelope(orch.job_id)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def test_provision_with_an_api_allocator_records_the_runtime_before_the_create(tmp_path):
+    ref = []
+    allocator = _RecordingAllocator(ref, result=_cpu_assignment("m-s-api"))
+    client = MagicMock()
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, client=client, allocator=allocator, assign_timeout=45.0)
+    ref.append(orch)
+
+    orch.provision()
+
+    client.assign.assert_not_called()
+    [(tunnel_client, kw)] = allocator.calls
+    assert tunnel_client is client
+    assert kw["read_timeout"] == 45.0
+    assert allocator.envelope_at_request.api_runtime == "runtimes/mc-test"
+    assert orch.env.allocator == "api"
+    assert orch.env.endpoint == "m-s-api"
+    assert orch.env.api_runtime == "runtimes/mc-test"
+
+
+def test_an_api_create_error_is_recorded_with_its_retry_class(tmp_path):
+    from colab_cli.colab_api import ColabApiError
+
+    ref = []
+    error = ColabApiError("create runtimes/mc-test: no capacity", status="FAILED_PRECONDITION", reason="NO_CAPACITY")
+    allocator = _RecordingAllocator(ref, error=error)
+    spec = _spec(accelerator=Accelerator(prefer=["L4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    with pytest.raises(PhaseError) as exc:
+        orch.provision()
+
+    assert exc.value.retry_class is RetryClass.RETRY_DIFFERENT
+    [attempt] = orch.env.provision_attempts
+    assert "FAILED_PRECONDITION" in attempt.error and "NO_CAPACITY" in attempt.error
+    assert attempt.retry_class is RetryClass.RETRY_DIFFERENT
+
+
+def test_a_tunnel_allocation_leaves_the_allocator_fields_out_of_the_envelope(tmp_path):
+    client = MagicMock()
+    client.assign.return_value = _cpu_assignment("m-s-cpu")
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, client=client)
+
+    orch.provision()
+
+    dumped = json.loads(orch.env.model_dump_json())
+    assert "allocator" not in dumped and "api_runtime" not in dumped

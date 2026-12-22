@@ -133,6 +133,12 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   the assign GET and POST only (`Client.assign(read_timeout=...)`, default
   `client.DEFAULT_ASSIGN_READ_TIMEOUT`). `job apply --async` forwards it to
   the detached apply.
+- `job apply --allocator api` allocates through the Colab API
+  (`colab_api.ApiAllocator`, passed to `Orchestrator` as `allocator`). The
+  allocator returns the runtime's tunnel assignment, found by proxy URL, so
+  everything after provision is keyed on the tunnel `endpoint` as for a
+  tunnel allocation. `envelope.api_runtime` is recorded before the create
+  request so a runtime with no recorded endpoint can still be deleted.
   Upstream removed its keep-alive pings on 2026-09-25
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,

@@ -657,6 +657,15 @@ class JobEnvelope(EnvelopeRecord):
     # pinged the assignment, and `job status` does not respawn a daemon for
     # the job. Omitted from the serialized envelope when false.
     keep_alive_disabled: bool = Field(default=False, exclude_if=lambda value: not value)
+    # How provision allocated the VM: "tunnel" (/tun/m/assign) or "api"
+    # (the Colab API, `job apply --allocator api`). Omitted when "tunnel".
+    allocator: Literal["tunnel", "api"] = Field(
+        default="tunnel", exclude_if=lambda value: value == "tunnel"
+    )
+    # The Colab API runtime name (`runtimes/{id}`), recorded before the
+    # create request is sent, so a VM whose tunnel endpoint was never
+    # recorded can still be deleted. Omitted when no API runtime was named.
+    api_runtime: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
     attempt: int = 1
     next_poll_after: int = 15
 

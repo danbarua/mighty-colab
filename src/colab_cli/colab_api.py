@@ -1,0 +1,382 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Allocate a VM through Google's Colab API (`colaboratory.googleapis.com`).
+
+`job apply --allocator api` uses this module instead of the tunnel endpoint
+`/tun/m/assign`. A runtime created through the Colab API also appears in the
+tunnel assignment listing (`Client.list_assignments`), with a proxy URL equal
+to the runtime's `connectionInfo.url`. `ApiAllocator.assign` returns that
+listed assignment, so the job's token refresh, keep-alive, release
+(`unassign`) and `job status --poll` work as they do for a tunnel
+allocation.
+
+| Request | Method and path |
+|---|---|
+| List the runtime specs | `GET /v1beta/runtimespecs` |
+| Create a runtime | `POST /v1beta/runtimes?runtimeId=&requestId=`, which returns an Operation |
+| Poll the create | `GET /v1beta/operations/{id}` |
+| Delete a runtime | `DELETE /v1beta/runtimes/{id}?allowMissing=true` |
+
+Every request sends the quota project as `x-goog-user-project`. The project
+must have `colaboratory.googleapis.com` enabled. `resolve_quota_project`
+reads it from the `GOOGLE_CLOUD_QUOTA_PROJECT` environment variable, then
+from `quota_project` in `~/.config/colab-cli/settings.json`.
+"""
+
+import logging
+import os
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional
+
+
+from colab_cli.client import (
+    ASSIGNMENT_CONNECT_TIMEOUT,
+    DEFAULT_ASSIGN_READ_TIMEOUT,
+    Accelerator,
+    Shape,
+    Variant,
+)
+from colab_cli.job.models import Cleanup, RetryClass
+from colab_cli.log_redaction import redact_log_text
+
+API_BASE = "https://colaboratory.googleapis.com/v1beta"
+QUOTA_PROJECT_ENV = "GOOGLE_CLOUD_QUOTA_PROJECT"
+QUOTA_PROJECT_HEADER = "x-goog-user-project"
+# The longest wait, in seconds, for one create to finish, across repeats of
+# the same request after DEADLINE_EXCEEDED. A runtime that is not ready by
+# then is deleted.
+CREATE_DEADLINE_SECONDS = 300.0
+CREATE_POLL_INTERVAL_SECONDS = 2.0
+# The tunnel listing is read this many times, CREATE_POLL_INTERVAL_SECONDS
+# apart, before a created runtime is reported as missing from it.
+LISTING_ATTEMPTS = 3
+
+_logger = logging.getLogger(__name__)
+
+# google.rpc.Code numbers, for Operation errors that carry only the number.
+_GRPC_STATUS = {
+    1: "CANCELLED",
+    2: "UNKNOWN",
+    3: "INVALID_ARGUMENT",
+    4: "DEADLINE_EXCEEDED",
+    5: "NOT_FOUND",
+    6: "ALREADY_EXISTS",
+    7: "PERMISSION_DENIED",
+    8: "RESOURCE_EXHAUSTED",
+    9: "FAILED_PRECONDITION",
+    10: "ABORTED",
+    11: "OUT_OF_RANGE",
+    12: "UNIMPLEMENTED",
+    13: "INTERNAL",
+    14: "UNAVAILABLE",
+    15: "DATA_LOSS",
+    16: "UNAUTHENTICATED",
+}
+
+# How `job apply` classes a failed create. FAILED_PRECONDITION is the API's
+# answer for no capacity for that accelerator, a used-up usage quota, or too
+# many active runtimes; the reasons that tell these apart are not
+# documented, so it is classed as capacity and the reason is kept in the
+# message.
+_RETRY_CLASS = {
+    "INVALID_ARGUMENT": RetryClass.FIX_HUMAN,
+    "PERMISSION_DENIED": RetryClass.FIX_HUMAN,
+    "UNAUTHENTICATED": RetryClass.FIX_HUMAN,
+    "FAILED_PRECONDITION": RetryClass.RETRY_DIFFERENT,
+    "INTERNAL": RetryClass.RETRY_DIFFERENT,
+    "UNKNOWN": RetryClass.RETRY_DIFFERENT,
+    "RESOURCE_EXHAUSTED": RetryClass.RETRY_SAME,
+    "DEADLINE_EXCEEDED": RetryClass.RETRY_SAME,
+    "UNAVAILABLE": RetryClass.RETRY_SAME,
+    "ABORTED": RetryClass.RETRY_SAME,
+}
+
+_VARIANT = {
+    Variant.DEFAULT: "VARIANT_CPU",
+    Variant.GPU: "VARIANT_GPU",
+    Variant.TPU: "VARIANT_TPU",
+}
+# `resolve_runtime_options` returns shape None unless high RAM was asked for;
+# the tunnel then sends no shape parameter, which is the standard shape.
+_SHAPE = {None: "SHAPE_STANDARD", Shape.STANDARD: "SHAPE_STANDARD", Shape.HIGH_RAM: "SHAPE_HIGHMEM"}
+
+
+class QuotaProjectMissing(Exception):
+    """No quota project is configured for the Colab API."""
+
+
+class ColabApiError(Exception):
+    """A failed Colab API request or create operation.
+
+    `status` is the google.rpc status name (for example FAILED_PRECONDITION),
+    `reason` the ErrorInfo reason when the error carries one, and
+    `http_status` the HTTP status of an error response (None for an error
+    inside a completed Operation).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: Optional[str] = None,
+        reason: Optional[str] = None,
+        http_status: Optional[int] = None,
+        retry_class: Optional[RetryClass] = None,
+    ):
+        self.status = status
+        self.reason = reason
+        self.http_status = http_status
+        self.response_body = None
+        self.retry_class = retry_class or _RETRY_CLASS.get(status or "", RetryClass.DO_NOT_RETRY)
+        detail = ", ".join(
+            part
+            for part in (
+                f"HTTP {http_status}" if http_status is not None else None,
+                status,
+                f"reason {reason}" if reason else None,
+            )
+            if part
+        )
+        super().__init__(redact_log_text(f"{message} ({detail})" if detail else message))
+
+
+def resolve_quota_project(settings) -> str:
+    """The quota project for the Colab API, from the environment, then settings."""
+    value = os.environ.get(QUOTA_PROJECT_ENV) or getattr(settings, "quota_project", None)
+    if not value:
+        raise QuotaProjectMissing(
+            "The Colab API needs a quota project: a Google Cloud project with "
+            f"colaboratory.googleapis.com enabled. Set {QUOTA_PROJECT_ENV}, or "
+            '"quota_project" in ~/.config/colab-cli/settings.json.'
+        )
+    return value
+
+
+def _error_from_status(status: Dict[str, Any], http_status: Optional[int], context: str) -> ColabApiError:
+    """A ColabApiError from a google.rpc.Status (an Operation error or the
+    `error` object of an HTTP error response)."""
+    name = status.get("status")
+    code = status.get("code")
+    if not name and isinstance(code, int) and http_status is None:
+        name = _GRPC_STATUS.get(code)
+    reason = next(
+        (
+            d.get("reason")
+            for d in status.get("details") or []
+            if isinstance(d, dict) and d.get("reason")
+        ),
+        None,
+    )
+    return ColabApiError(
+        f"{context}: {status.get('message') or 'no message'}",
+        status=name,
+        reason=reason,
+        http_status=http_status,
+    )
+
+
+class ColabApiClient:
+    """REST calls to the Colab API. `session` is an authorized
+    `requests.Session` with the `colaboratory` OAuth scope."""
+
+    def __init__(self, session, quota_project: str, *, poll_interval: float = CREATE_POLL_INTERVAL_SECONDS):
+        self.session = session
+        self.quota_project = quota_project
+        self.poll_interval = poll_interval
+
+    def _request(self, method: str, path: str, *, read_timeout: float, **kwargs) -> Dict[str, Any]:
+        response = self.session.request(
+            method,
+            f"{API_BASE}/{path}",
+            headers={QUOTA_PROJECT_HEADER: self.quota_project},
+            timeout=(ASSIGNMENT_CONNECT_TIMEOUT, read_timeout),
+            **kwargs,
+        )
+        try:
+            body = response.json() if response.content else {}
+        except ValueError:
+            body = {}
+        if not response.ok:
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, dict):
+                raise _error_from_status(error, response.status_code, f"{method} {path}")
+            raise ColabApiError(
+                f"{method} {path}: {response.reason or 'error'}", http_status=response.status_code
+            )
+        return body
+
+    def list_runtime_specs(self, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT) -> List[Dict[str, Any]]:
+        return self._request("GET", "runtimespecs", read_timeout=read_timeout).get("runtimeSpecs", [])
+
+    def create_runtime(
+        self,
+        spec_key: Dict[str, str],
+        *,
+        runtime_id: str,
+        request_id: str,
+        read_timeout: float,
+        deadline_seconds: float = CREATE_DEADLINE_SECONDS,
+    ) -> Dict[str, Any]:
+        """Create a runtime and wait until it is ready; return the Runtime.
+
+        A DEADLINE_EXCEEDED operation error means the runtime is still being
+        created: the same request (same `runtime_id` and `request_id`) is sent
+        again, which waits for the same runtime. Past `deadline_seconds` this
+        raises DEADLINE_EXCEEDED.
+        """
+        deadline = time.monotonic() + deadline_seconds
+        params = {"runtimeId": runtime_id, "requestId": request_id}
+        while True:
+            op = self._request(
+                "POST", "runtimes", read_timeout=read_timeout, params=params,
+                json={"runtimeSpec": spec_key},
+            )
+            while not op.get("done"):
+                if time.monotonic() >= deadline:
+                    raise ColabApiError(
+                        f"runtimes/{runtime_id} was not ready within {deadline_seconds:g} s",
+                        status="DEADLINE_EXCEEDED",
+                    )
+                time.sleep(self.poll_interval)
+                op = self._request("GET", op["name"], read_timeout=read_timeout)
+            error = op.get("error")
+            if not error:
+                return op["response"]
+            failure = _error_from_status(error, None, f"create runtimes/{runtime_id}")
+            if failure.status == "DEADLINE_EXCEEDED" and time.monotonic() < deadline:
+                _logger.info(
+                    "create runtimes/%s returned DEADLINE_EXCEEDED; sending the same request again",
+                    runtime_id,
+                )
+                continue
+            raise failure
+
+    def delete_runtime(self, name: str, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT) -> None:
+        self._request("DELETE", name, read_timeout=read_timeout, params={"allowMissing": "true"})
+
+
+def _spec_label(key: Dict[str, str]) -> str:
+    return f"{key.get('accelerator')}/{key.get('variant')}/{key.get('shape')}"
+
+
+class ApiAllocator:
+    """Allocate a VM with `ColabApiClient.create_runtime` and return its
+    tunnel assignment."""
+
+    def __init__(self, api: ColabApiClient, *, poll_interval: Optional[float] = None):
+        self.api = api
+        self.poll_interval = api.poll_interval if poll_interval is None else poll_interval
+
+    def _spec_key(
+        self, variant: Variant, accelerator: Accelerator, shape: Optional[Shape], read_timeout: float
+    ) -> Dict[str, str]:
+        wanted = {
+            "variant": _VARIANT[variant],
+            "accelerator": accelerator.value,
+            "shape": _SHAPE[shape],
+        }
+        specs = self.api.list_runtime_specs(read_timeout=read_timeout)
+        for spec in specs:
+            if spec.get("key") == wanted and spec.get("eligible"):
+                return wanted
+        eligible = ", ".join(_spec_label(s["key"]) for s in specs if s.get("eligible") and "key" in s)
+        raise ColabApiError(
+            f"the account is not eligible for the runtime spec {_spec_label(wanted)}; "
+            f"eligible specs: {eligible or 'none'}",
+            retry_class=RetryClass.RETRY_DIFFERENT,
+        )
+
+    def _listed_assignment(self, tunnel_client, proxy_url: str):
+        target = proxy_url.rstrip("/")
+        for attempt in range(1, LISTING_ATTEMPTS + 1):
+            for assignment in tunnel_client.list_assignments():
+                if assignment.runtime_proxy_info.url.rstrip("/") == target:
+                    return assignment
+            if attempt < LISTING_ATTEMPTS:
+                _logger.info(
+                    "no tunnel assignment has proxy URL %s yet (listing %d of %d)",
+                    target, attempt, LISTING_ATTEMPTS,
+                )
+                time.sleep(self.poll_interval)
+        return None
+
+    def assign(
+        self,
+        tunnel_client,
+        *,
+        variant: Variant,
+        accelerator: Accelerator,
+        shape: Optional[Shape],
+        read_timeout: float,
+        on_requested: Callable[[str], None],
+    ):
+        """Create a runtime for the spec and return its tunnel assignment.
+
+        `on_requested` receives the runtime name before the create request is
+        sent, so the caller can record it. A failure after that point
+        deletes the runtime before the error propagates.
+        """
+        key = self._spec_key(variant, accelerator, shape, read_timeout)
+        runtime_id = f"mc-{uuid.uuid4().hex[:20]}"
+        name = f"runtimes/{runtime_id}"
+        on_requested(name)
+        try:
+            runtime = self.api.create_runtime(
+                key, runtime_id=runtime_id, request_id=str(uuid.uuid4()), read_timeout=read_timeout
+            )
+            proxy_url = runtime["connectionInfo"]["url"]
+            assignment = self._listed_assignment(tunnel_client, proxy_url)
+        except BaseException:
+            self._delete_after_failure(name)
+            raise
+        if assignment is None:
+            deleted = self._delete_after_failure(name)
+            raise ColabApiError(
+                f"{name} was created, but no tunnel assignment has its proxy URL; "
+                + ("the runtime was deleted" if deleted else "deleting the runtime failed"),
+                retry_class=RetryClass.DO_NOT_RETRY,
+            )
+        return assignment
+
+    def _delete_after_failure(self, name: str) -> bool:
+        try:
+            self.api.delete_runtime(name)
+            _logger.warning("deleted %s after its allocation failed", name)
+            return True
+        except Exception as error:  # noqa: BLE001 - the original failure propagates
+            _logger.warning(
+                "deleting %s after its allocation failed also failed: %s: %s; "
+                "the runtime may still be billing",
+                name, type(error).__name__, error,
+            )
+            return False
+
+
+def release_api_runtime(api: ColabApiClient, name: str):
+    """Delete the runtime `name` (missing is not an error). Returns
+    `(Cleanup.RELEASED, None)`, or `(Cleanup.FAILED, description)`; never
+    raises. Used when a job recorded an API runtime but no tunnel endpoint,
+    for example after `job apply` was killed during the create."""
+    try:
+        api.delete_runtime(name)
+        return Cleanup.RELEASED, None
+    except Exception as error:  # noqa: BLE001 - every caller records the outcome
+        return Cleanup.FAILED, f"deleting {name} failed: {type(error).__name__}: {error}"
+
+
+def api_client_for(state) -> ColabApiClient:
+    """A ColabApiClient on the CLI's authorized session and configured
+    quota project. Raises QuotaProjectMissing."""
+    return ColabApiClient(state.client.session, resolve_quota_project(state.settings_store.load()))

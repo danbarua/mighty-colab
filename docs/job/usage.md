@@ -31,7 +31,7 @@ Use `mighty-colab sessions` after every interrupted run and explicitly destroy a
 
 ```bash
 mighty-colab job plan SPEC_FILE [--out PATH] [--no-probe]
-mighty-colab job apply [PLAN_FILE] [--job-id ID] [--timeout S] [--leave-up] [--async] [--no-keepalive]
+mighty-colab job apply [PLAN_FILE] [--job-id ID] [--timeout S] [--leave-up] [--async] [--no-keepalive] [--assign-timeout S] [--allocator tunnel|api]
 mighty-colab job status JOB_ID [--poll] [--interval S]
 mighty-colab job destroy JOB_ID [--cancel-only] [--wait S]
 
@@ -46,6 +46,34 @@ local record collection as a whole, and doesn't touch the VM.
 `plan` never allocates a VM. It writes redacted `spec.json` and `plan.json` records, writes a redacted explicit `--out` path, and creates an adjacent mode-0600 `.mighty-colab-secrets.json` sidecar when query credentials exist. Keep that sidecar beside the plan: `apply` validates and hydrates it before allocation. By default planning also performs one-byte ranged GET probes of declared data URLs; `--no-probe` disables those reads. Plans are written even with warnings or errors; `apply` refuses errors and refuses warnings unless the spec sets `ignore_warnings: true`.
 
 `apply` accepts either a plan-file positional argument or `--job-id`. Apply's deadline is `wall_clock` + 600 seconds after launch; `--timeout N` replaces it with N seconds for the whole call from its start. When the deadline passes with no verdict, apply cancels the job, waits up to 300 seconds for its result, and releases the VM; the watchdog's `wall_clock` kill still applies on the VM. `job status --poll` gives an orphaned job the same default deadline; a plain `job status` only reports a job past it. `--leave-up` keeps the VM after completion. `--async` starts `apply` as a detached background process and returns at once with the job ID, the process ID and the path of its log (`apply.log` in the job directory); follow it with `job status --poll`. `--no-keepalive` starts no keep-alive daemon for the job's VM; it is recorded in the envelope as `keep_alive_disabled`, `job status` does not respawn a daemon for the job, and when the assignment disappears, the reason states that keep-alive was off.
+
+### Allocating through the Colab API (`--allocator api`)
+
+`--allocator` chooses how provision allocates the VM:
+
+| Value | Request | Needs |
+|---|---|---|
+| `tunnel` (default) | `POST /tun/m/assign` on colab.research.google.com, the endpoint the Colab web UI uses | nothing beyond sign-in |
+| `api` | `POST /v1beta/runtimes` on colaboratory.googleapis.com (the Colab API's create_runtime) | a quota project |
+
+The quota project is a Google Cloud project with `colaboratory.googleapis.com` enabled. Apply reads it from the `GOOGLE_CLOUD_QUOTA_PROJECT` environment variable, then from `"quota_project"` in `~/.config/colab-cli/settings.json`, and sends it as `x-goog-user-project`. Without one, apply fails before provisioning with reason `quota_project_missing`. `--async` passes `--allocator` to the detached apply.
+
+With `api`, provision does the following for each accelerator in `accelerator.prefer`:
+
+1. It looks up the matching runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for fails that attempt with `retry_different` and lists the eligible specs, and nothing is created.
+2. It records the runtime name (`runtimes/mc-<id>`) in the envelope as `api_runtime`, then sends the create request and polls the returned operation for up to 300 s. A `DEADLINE_EXCEEDED` operation error repeats the same request, which waits for the same runtime.
+3. It finds the runtime in the tunnel assignment listing by its proxy URL, which equals the runtime's `connectionInfo.url`, and records that assignment's `endpoint`. From here the job runs exactly as a tunnel allocation does: token refresh, keep-alive, `job status --poll` and release (`unassign`) all use the endpoint.
+4. If any step after the create request fails, the runtime is deleted before the attempt is recorded. If apply dies before the endpoint is recorded, `job status --poll`, `job destroy` and apply's own cleanup delete the runtime named in `api_runtime`.
+
+Create errors keep their google.rpc status and `ErrorInfo` reason in `provision_attempts[].error`. Their retry classes:
+
+| Status | Retry class |
+|---|---|
+| `FAILED_PRECONDITION` (no capacity for the accelerator, usage quota used up, or too many active runtimes; the API does not document reasons that tell these apart) | `retry_different` |
+| `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `ABORTED` | `retry_same` |
+| `PERMISSION_DENIED` (for example the Colab API is not enabled in the quota project), `UNAUTHENTICATED`, `INVALID_ARGUMENT` | `fix_human` |
+
+The envelope records `"allocator": "api"`; both fields are omitted for a tunnel allocation.
 
 `destroy --cancel-only` writes cancellation intent that runner and watchdog consume, but deliberately does not unassign the VM; failure to write the intent is an error. A full `destroy` of a running job writes the same intent and waits up to `--wait` seconds (default 300) for the runner to stop the job, upload artifacts and write its result before release. If the job's `job apply` is still running, `destroy` waits for that supervisor to release the VM instead of releasing it a second time.
 
