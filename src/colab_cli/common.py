@@ -447,19 +447,35 @@ class PrivateRotatingFileHandler(RotatingFileHandler):
         return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
 
 
-def _restrict_log_files(base_path: str, backup_count: int) -> list[tuple[str, int]]:
+def _restrict_log_files(base_path: str, backup_count: int) -> list[str]:
     """Set `LOG_FILE_MODE` on the log file and its backups where group or
-    other users have any access. Returns each changed path with its old mode."""
-    changed = []
+    other users have any access. Returns one WARNING message per file whose
+    mode was changed or could not be read or changed; a failure does not
+    stop logging from starting."""
+    warnings = []
     for path in [base_path] + [f"{base_path}.{i}" for i in range(1, backup_count + 1)]:
         try:
             mode = stat.S_IMODE(os.stat(path).st_mode)
         except FileNotFoundError:
             continue
-        if mode & 0o077:
+        except OSError as e:
+            warnings.append(f"Could not read the mode of {path}: {type(e).__name__}: {e}")
+            continue
+        if not mode & 0o077:
+            continue
+        try:
             os.chmod(path, LOG_FILE_MODE)
-            changed.append((path, mode))
-    return changed
+        except OSError as e:
+            warnings.append(
+                f"Could not change the mode of {path} from {oct(mode)} to "
+                f"{oct(LOG_FILE_MODE)}: {type(e).__name__}: {e}"
+            )
+            continue
+        warnings.append(
+            f"Changed the mode of {path} from {oct(mode)} to {oct(LOG_FILE_MODE)}: "
+            "the log can contain request details"
+        )
+    return warnings
 
 
 def setup_logging(log_to_stderr: bool, debug: bool = False):
@@ -488,7 +504,7 @@ def setup_logging(log_to_stderr: bool, debug: bool = False):
     log_dir = os.path.expanduser("~/.config/colab-cli")
     os.makedirs(log_dir, exist_ok=True)
     log_path = os.path.join(log_dir, "colab.log")
-    restricted = _restrict_log_files(log_path, LOG_FILE_BACKUP_COUNT)
+    mode_warnings = _restrict_log_files(log_path, LOG_FILE_BACKUP_COUNT)
     # Every CLI invocation is a fresh process that re-runs this function and
     # re-opens the same file -- a plain FileHandler has no cap, so it grows
     # forever across the tool's lifetime (observed: 192MB from about a
@@ -507,10 +523,5 @@ def setup_logging(log_to_stderr: bool, debug: bool = False):
         stream_handler.setFormatter(RedactingFormatter(log_format))
         logger.addHandler(stream_handler)
 
-    for path, old_mode in restricted:
-        logging.getLogger(__name__).warning(
-            "Changed the mode of %s from %s to %s: the log can contain request details",
-            path,
-            oct(old_mode),
-            oct(LOG_FILE_MODE),
-        )
+    for message in mode_warnings:
+        logging.getLogger(__name__).warning("%s", message)

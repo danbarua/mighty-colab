@@ -188,3 +188,22 @@ def test_a_rotated_log_file_is_readable_only_by_its_owner(_isolated_home):
 
     assert _mode(_isolated_home) == 0o600
     assert _mode(f"{_isolated_home}.1") == 0o600
+
+
+def test_a_log_file_whose_mode_cannot_be_changed_is_reported_and_logging_still_starts(
+    _isolated_home, mocker
+):
+    _isolated_home.parent.mkdir(parents=True)
+    _isolated_home.write_text("old line\n")
+    os.chmod(_isolated_home, 0o644)
+    mocker.patch("colab_cli.common.os.chmod", side_effect=PermissionError(1, "Operation not permitted"))
+
+    setup_logging(log_to_stderr=False)
+    logging.getLogger("t").info("still logging")
+    _flush()
+
+    text = _isolated_home.read_text()
+    assert "still logging" in text
+    assert "WARNING" in text
+    assert str(_isolated_home) in text
+    assert "Operation not permitted" in text
