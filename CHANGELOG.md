@@ -10,6 +10,12 @@ below corresponds to a tag of the same name.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-22
+
+### Added
+
+- **`job apply --allocator api` allocates the VM through Google's Colab API.** With this option, `job apply` creates the runtime with the Colab API (`colaboratory.googleapis.com`) instead of `/tun/m/assign`. The rest of the job runs as before. The default stays `--allocator tunnel`. The option needs a Google Cloud quota project with the Colab API enabled, set in `GOOGLE_CLOUD_QUOTA_PROJECT` or as `quota_project` in `settings.json`. Without one, apply stops before allocating with reason `quota_project_missing`. The job record stores the runtime's name before it is created. If allocation fails, the runtime is deleted and the deletion is checked. API errors keep Google's status and reason, and each has a retry class. (#98)
+
 ## [0.8.3] - 2026-12-22
 
 ### Added
@@ -545,7 +551,8 @@ below corresponds to a tag of the same name.
 - The experimental `colab-mcp` git submodule, superseded by the hand-rolled
   MCP server above.
 
-[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/danbarua/mighty-colab/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/danbarua/mighty-colab/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/danbarua/mighty-colab/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/danbarua/mighty-colab/compare/v0.8.0...v0.8.1
