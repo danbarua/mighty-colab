@@ -13,10 +13,25 @@
 # limitations under the License.
 
 import ipaddress
+import os
 import socket
+import tempfile
 
-import pytest
-from unittest.mock import MagicMock
+# Point HOME at a temporary directory before any test module imports
+# colab_cli: several paths (for example auth.TOKEN_CONFIG_PATH) are expanded
+# from HOME at import time, and the code under test creates, writes and
+# changes the mode of files under ~/.config/colab-cli.
+_TEST_HOME = tempfile.mkdtemp(prefix="colab-cli-test-home-")
+os.environ["HOME"] = _TEST_HOME
+
+import shutil  # noqa: E402
+
+import pytest  # noqa: E402
+from unittest.mock import MagicMock  # noqa: E402
+
+
+def pytest_sessionfinish(session, exitstatus):
+    shutil.rmtree(_TEST_HOME, ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)

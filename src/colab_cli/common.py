@@ -18,7 +18,6 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import signal
-import stat
 import sys
 import time
 from typing import NoReturn, Optional
@@ -29,6 +28,11 @@ from colab_cli.auth import AuthenticationError, AuthProvider, get_credentials
 from colab_cli.client import Client, Prod
 from colab_cli.history import HistoryLogger
 from colab_cli.log_redaction import RedactingFormatter
+from colab_cli.private_files import (
+    PRIVATE_DIR_MODE,
+    default_config_dir,
+    restrict_mode_message,
+)
 from colab_cli.state import StateStore, SettingsStore
 
 # `--json` envelope schema version, stamped on every emitted envelope so a
@@ -452,30 +456,14 @@ def _restrict_log_files(base_path: str, backup_count: int) -> list[str]:
     other users have any access. Returns one WARNING message per file whose
     mode was changed or could not be read or changed; a failure does not
     stop logging from starting."""
-    warnings = []
+    messages = []
     for path in [base_path] + [f"{base_path}.{i}" for i in range(1, backup_count + 1)]:
-        try:
-            mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            continue
-        except OSError as e:
-            warnings.append(f"Could not read the mode of {path}: {type(e).__name__}: {e}")
-            continue
-        if not mode & 0o077:
-            continue
-        try:
-            os.chmod(path, LOG_FILE_MODE)
-        except OSError as e:
-            warnings.append(
-                f"Could not change the mode of {path} from {oct(mode)} to "
-                f"{oct(LOG_FILE_MODE)}: {type(e).__name__}: {e}"
-            )
-            continue
-        warnings.append(
-            f"Changed the mode of {path} from {oct(mode)} to {oct(LOG_FILE_MODE)}: "
-            "the log can contain request details"
+        message = restrict_mode_message(
+            path, LOG_FILE_MODE, "the log can contain request details"
         )
-    return warnings
+        if message:
+            messages.append(message)
+    return messages
 
 
 def setup_logging(log_to_stderr: bool, debug: bool = False):
@@ -501,10 +489,22 @@ def setup_logging(log_to_stderr: bool, debug: bool = False):
     requests_log.setLevel(level)
     requests_log.propagate = True
 
-    log_dir = os.path.expanduser("~/.config/colab-cli")
-    os.makedirs(log_dir, exist_ok=True)
+    log_dir = default_config_dir()
+    # Every command calls setup_logging first, so this is where the config
+    # directory is created and kept at 0700. The WARNINGs are logged once
+    # the handlers below exist.
+    os.makedirs(log_dir, mode=PRIVATE_DIR_MODE, exist_ok=True)
+    mode_warnings = [
+        m
+        for m in [
+            restrict_mode_message(
+                log_dir, PRIVATE_DIR_MODE, "the directory holds credentials and logs"
+            )
+        ]
+        if m
+    ]
     log_path = os.path.join(log_dir, "colab.log")
-    mode_warnings = _restrict_log_files(log_path, LOG_FILE_BACKUP_COUNT)
+    mode_warnings += _restrict_log_files(log_path, LOG_FILE_BACKUP_COUNT)
     # Every CLI invocation is a fresh process that re-runs this function and
     # re-opens the same file -- a plain FileHandler has no cap, so it grows
     # forever across the tool's lifetime (observed: 192MB from about a

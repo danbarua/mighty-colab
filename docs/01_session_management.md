@@ -122,7 +122,7 @@ Colab can delete inactive VMs, so the CLI implements a background keep-alive mec
 - **Global Flags**:
     - `-c`, `--client-oauth-config`: Path to the client secrets JSON file (default: `~/.colab-cli-oauth-config.json`).
     - `--config`: Path to the session state JSON file (default: `~/.config/colab-cli/sessions.json`).
-- **Token Storage**: Credentials are persisted to `~/.config/colab-cli/token.json` after the initial flow.
+- **Token Storage**: Credentials are persisted to `~/.config/colab-cli/token.json` after the initial flow. The file is written with mode 0600, in a directory kept at 0700. An existing `token.json` with group or other access is changed to 0600 each time it is loaded, and a WARNING names the old mode.
 - Use `requests` for robust HTTP interactions and `pydantic` for schema validation.
 - Handle authentication headers (likely `Authorization: Bearer <token>` or cookies).
 

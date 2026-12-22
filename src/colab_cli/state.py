@@ -21,6 +21,13 @@ from typing import Dict, Optional, Tuple, Iterator, IO
 import filelock
 from pydantic import BaseModel
 
+from colab_cli.private_files import (
+    default_config_dir,
+    ensure_private_dir,
+    open_private,
+    restrict_file_mode,
+)
+
 
 class SessionState(BaseModel):
     name: str
@@ -77,7 +84,15 @@ class _LockedFileStore:
         self._rwlock = filelock.ReadWriteLock(self.lock_path, is_singleton=False)
 
     def _ensure_dir(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        # The default config directory holds credentials, so it is kept at
+        # 0700. A store placed elsewhere with --config gets a 0600 file, but
+        # the mode of the directory the user chose is not changed.
+        directory = os.path.dirname(self.path)
+        if os.path.abspath(directory) == os.path.abspath(default_config_dir()):
+            ensure_private_dir(directory)
+        else:
+            os.makedirs(directory, exist_ok=True)
+        restrict_file_mode(self.path)
 
     def _write_data(self, f: IO, data: str):
         f.seek(0)
@@ -98,7 +113,9 @@ class _LockedFileStore:
     @contextlib.contextmanager
     def _lock_exclusive(self) -> Iterator[IO]:
         with self._rwlock.write_lock():
-            with open(self.path, "a+") as f:
+            with open_private(
+                self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, "a+"
+            ) as f:
                 yield f
 
 
