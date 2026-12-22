@@ -396,3 +396,15 @@ def test_prune_session_accepts_existing_absence_proof(mocker):
 
     state.client.list_assignments.assert_not_called()
     state.store.remove.assert_called_once_with("gone")
+
+
+@pytest.mark.parametrize("store_cls", [StateStore, SettingsStore])
+def test_a_store_in_a_directory_that_does_not_exist_yet_creates_it(tmp_path, store_cls):
+    # filelock's ReadWriteLock opens its SQLite lock file when constructed,
+    # so the store must create its directory before building the lock.
+    path = tmp_path / "not-created-yet" / "colab-cli" / "store.json"
+
+    store = store_cls(str(path))
+
+    assert path.parent.is_dir()
+    assert store.path == str(path)

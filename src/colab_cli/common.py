@@ -18,6 +18,7 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import signal
+import stat
 import sys
 import time
 from typing import NoReturn, Optional
@@ -27,6 +28,7 @@ import typer
 from colab_cli.auth import AuthenticationError, AuthProvider, get_credentials
 from colab_cli.client import Client, Prod
 from colab_cli.history import HistoryLogger
+from colab_cli.log_redaction import RedactingFormatter
 from colab_cli.state import StateStore, SettingsStore
 
 # `--json` envelope schema version, stamped on every emitted envelope so a
@@ -429,6 +431,53 @@ def kill_process(pid: int) -> bool:
     return False
 
 
+# `colab.log` is created readable and writable only by its owner. Under
+# `--debug` it holds request lines and response bodies; `RedactingFormatter`
+# masks the credentials in them, and the file mode limits who can read the rest.
+LOG_FILE_MODE = 0o600
+LOG_FILE_BACKUP_COUNT = 5
+
+
+class PrivateRotatingFileHandler(RotatingFileHandler):
+    """A `RotatingFileHandler` that creates each log file with `LOG_FILE_MODE`,
+    including the new file it opens after a rollover."""
+
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, LOG_FILE_MODE)
+        return os.fdopen(fd, self.mode, encoding=self.encoding, errors=self.errors)
+
+
+def _restrict_log_files(base_path: str, backup_count: int) -> list[str]:
+    """Set `LOG_FILE_MODE` on the log file and its backups where group or
+    other users have any access. Returns one WARNING message per file whose
+    mode was changed or could not be read or changed; a failure does not
+    stop logging from starting."""
+    warnings = []
+    for path in [base_path] + [f"{base_path}.{i}" for i in range(1, backup_count + 1)]:
+        try:
+            mode = stat.S_IMODE(os.stat(path).st_mode)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            warnings.append(f"Could not read the mode of {path}: {type(e).__name__}: {e}")
+            continue
+        if not mode & 0o077:
+            continue
+        try:
+            os.chmod(path, LOG_FILE_MODE)
+        except OSError as e:
+            warnings.append(
+                f"Could not change the mode of {path} from {oct(mode)} to "
+                f"{oct(LOG_FILE_MODE)}: {type(e).__name__}: {e}"
+            )
+            continue
+        warnings.append(
+            f"Changed the mode of {path} from {oct(mode)} to {oct(LOG_FILE_MODE)}: "
+            "the log can contain request details"
+        )
+    return warnings
+
+
 def setup_logging(log_to_stderr: bool, debug: bool = False):
     """Configure the root logger.
 
@@ -438,6 +487,10 @@ def setup_logging(log_to_stderr: bool, debug: bool = False):
     DEBUG-by-default root logger meant every invocation's log file (and
     stderr, under --logtostderr/--json) filled with their internal chatter
     -- not something a "normal" CLI does by default.
+
+    Every handler formats through `RedactingFormatter`, so credentials in a
+    record (request headers, response bodies, URLs, tracebacks) are masked
+    before they reach the file or stderr.
     """
     log_format = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
     level = logging.DEBUG if debug else logging.INFO
@@ -450,20 +503,25 @@ def setup_logging(log_to_stderr: bool, debug: bool = False):
 
     log_dir = os.path.expanduser("~/.config/colab-cli")
     os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, "colab.log")
+    mode_warnings = _restrict_log_files(log_path, LOG_FILE_BACKUP_COUNT)
     # Every CLI invocation is a fresh process that re-runs this function and
     # re-opens the same file -- a plain FileHandler has no cap, so it grows
     # forever across the tool's lifetime (observed: 192MB from about a
     # week of normal use). 10MB x 5 backups bounds it to ~60MB total while
     # still keeping recent history for debugging.
-    file_handler = RotatingFileHandler(
-        os.path.join(log_dir, "colab.log"),
+    file_handler = PrivateRotatingFileHandler(
+        log_path,
         maxBytes=10 * 1024 * 1024,
-        backupCount=5,
+        backupCount=LOG_FILE_BACKUP_COUNT,
     )
-    file_handler.setFormatter(logging.Formatter(log_format))
+    file_handler.setFormatter(RedactingFormatter(log_format))
     logger.addHandler(file_handler)
 
     if log_to_stderr:
         stream_handler = logging.StreamHandler(sys.stderr)
-        stream_handler.setFormatter(logging.Formatter(log_format))
+        stream_handler.setFormatter(RedactingFormatter(log_format))
         logger.addHandler(stream_handler)
+
+    for message in mode_warnings:
+        logging.getLogger(__name__).warning("%s", message)

@@ -26,7 +26,18 @@ can be installed on one machine, so always invoke `mighty-colab`.
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;
-  - `jobs/<job_id>/`: job records (`job/store.py`).
+  - `jobs/<job_id>/`: job records (`job/store.py`);
+  - `colab.log` and five rotated backups: the log that `common.setup_logging`
+    configures. It is created with mode 0600, and an existing file with
+    group or other access is changed to 0600 with a WARNING.
+- **Log redaction**: every handler that `setup_logging` adds formats through
+  `log_redaction.RedactingFormatter`, which masks credential values
+  (credential headers, `Bearer` and `ya29.` tokens, `token`-named JSON
+  fields, credential query parameters, URL userinfo) in each record and
+  traceback. Under `--debug`, `Client._issue_request` logs request headers
+  and response bodies, and third-party loggers log URLs, so this applies to
+  their lines too. Add a new credential header, field or query parameter
+  name to the lists in `log_redaction.py`.
 - **`--json`**: the commands in `cli.JSON_CAPABLE_COMMANDS` (`exec`, `run`,
   `exec-async`, `log`, `new`, `stop`, `sessions`, `status`, `usage`, and the
   `job` and `jobs` groups) print one envelope, validated by a model in
