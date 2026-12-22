@@ -558,6 +558,11 @@ class ProvisionAttempt(EnvelopeRecord):
     # page that carries no detail).
     body: Optional[str] = None
     retry_class: Optional[RetryClass] = None
+    # `--allocator api`: the runtime this attempt created or named, and
+    # whether it was confirmed deleted after the attempt failed. Omitted
+    # for a tunnel attempt.
+    api_runtime: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
+    api_runtime_deleted: Optional[bool] = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def summary(self) -> str:

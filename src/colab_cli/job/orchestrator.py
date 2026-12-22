@@ -173,6 +173,8 @@ def _failed_assign(want: str, error: BaseException) -> ProvisionAttempt:
                 status, isinstance(error, requests.exceptions.RequestException)
             )
         ),
+        api_runtime=getattr(error, "api_runtime", None),
+        api_runtime_deleted=getattr(error, "api_runtime_deleted", None),
     )
 
 

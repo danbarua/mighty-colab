@@ -61,9 +61,9 @@ The quota project is a Google Cloud project with `colaboratory.googleapis.com` e
 With `api`, provision does the following for each accelerator in `accelerator.prefer`:
 
 1. It looks up the matching runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for fails that attempt with `retry_different` and lists the eligible specs, and nothing is created.
-2. It records the runtime name (`runtimes/mc-<id>`) in the envelope as `api_runtime`, then sends the create request and polls the returned operation for up to 300 s. A `DEADLINE_EXCEEDED` operation error repeats the same request, which waits for the same runtime.
+2. It records the runtime name (`runtimes/mc-<id>`) in the envelope as `api_runtime`, then sends the create request and polls the returned operation for up to 300 s. A `DEADLINE_EXCEEDED` operation error repeats the same request (same `runtimeId` and `requestId`), which waits for the same runtime. If the repeat is answered `ALREADY_EXISTS`, the runtime the first request created is fetched with `runtimes.get`.
 3. It finds the runtime in the tunnel assignment listing by its proxy URL, which equals the runtime's `connectionInfo.url`, and records that assignment's `endpoint`. From here the job runs exactly as a tunnel allocation does: token refresh, keep-alive, `job status --poll` and release (`unassign`) all use the endpoint.
-4. If any step after the create request fails, the runtime is deleted before the attempt is recorded. If apply dies before the endpoint is recorded, `job status --poll`, `job destroy` and apply's own cleanup delete the runtime named in `api_runtime`.
+4. If any step after the create request fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms it is gone. The failed attempt in `provision_attempts[]` records `api_runtime` and `api_runtime_deleted`; `api_runtime_deleted: false` means the runtime may still exist and be billing. If apply dies before the endpoint is recorded, `job status --poll`, `job destroy` and apply's own cleanup delete the runtime named in the envelope's `api_runtime`.
 
 Create errors keep their google.rpc status and `ErrorInfo` reason in `provision_attempts[].error`. Their retry classes:
 
@@ -73,7 +73,7 @@ Create errors keep their google.rpc status and `ErrorInfo` reason in `provision_
 | `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `ABORTED` | `retry_same` |
 | `PERMISSION_DENIED` (for example the Colab API is not enabled in the quota project), `UNAUTHENTICATED`, `INVALID_ARGUMENT` | `fix_human` |
 
-The envelope records `"allocator": "api"`; both fields are omitted for a tunnel allocation.
+The envelope records `"allocator": "api"` and `api_runtime`. A tunnel allocation omits `allocator`, `api_runtime`, and the two `api_runtime` fields of each provision attempt.
 
 `destroy --cancel-only` writes cancellation intent that runner and watchdog consume, but deliberately does not unassign the VM; failure to write the intent is an error. A full `destroy` of a running job writes the same intent and waits up to `--wait` seconds (default 300) for the runner to stop the job, upload artifacts and write its result before release. If the job's `job apply` is still running, `destroy` waits for that supervisor to release the VM instead of releasing it a second time.
 

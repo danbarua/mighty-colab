@@ -320,6 +320,7 @@ def test_a_runtime_missing_from_the_tunnel_listing_is_deleted_and_reported():
             _response(200, SPECS),
             _response(200, {"name": "operations/op-1", "done": True, "response": _runtime()}),
             _response(200, {}),
+            _response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}}),
         ],
         [_listed("m-other", url="https://8080-m-other-c.example")],
     )
@@ -331,8 +332,8 @@ def test_a_runtime_missing_from_the_tunnel_listing_is_deleted_and_reported():
         )
 
     assert "runtimes/mc-" in str(exc.value)
-    assert "deleted" in str(exc.value)
-    assert session.request.call_args_list[-1].args[0] == "DELETE"
+    assert "was deleted" in str(exc.value)
+    assert [c.args[0] for c in session.request.call_args_list[-2:]] == ["DELETE", "GET"]
 
 
 def test_a_create_that_fails_after_the_request_deletes_the_runtime_it_named():
@@ -341,6 +342,7 @@ def test_a_create_that_fails_after_the_request_deletes_the_runtime_it_named():
             _response(200, SPECS),
             requests.exceptions.ReadTimeout("stalled create"),
             _response(200, {}),
+            _response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}}),
         ],
         [],
     )
@@ -351,5 +353,62 @@ def test_a_create_that_fails_after_the_request_deletes_the_runtime_it_named():
             shape=Shape.STANDARD, read_timeout=30.0, on_requested=lambda _n: None,
         )
 
+    delete, confirm = session.request.call_args_list[-2:]
+    assert delete.args[0] == "DELETE" and delete.args[1].startswith(f"{API_BASE}/runtimes/mc-")
+    assert confirm.args[0] == "GET" and confirm.args[1] == delete.args[1]
+
+
+def test_a_repeated_create_answered_already_exists_fetches_the_runtime():
+    key = SPECS["runtimeSpecs"][1]["key"]
+    api, session = _api(
+        [
+            _response(200, {"name": "operations/op-1", "done": True, "error": {"code": 4, "message": "still creating"}}),
+            _response(200, {"name": "operations/op-2", "done": True, "error": {"code": 6, "message": "exists"}}),
+            _response(200, _runtime(name="runtimes/mc-abc")),
+        ]
+    )
+
+    runtime = api.create_runtime(key, runtime_id="mc-abc", request_id="req-1", read_timeout=30.0, deadline_seconds=60)
+
+    assert runtime["name"] == "runtimes/mc-abc"
     last = session.request.call_args_list[-1]
-    assert last.args[0] == "DELETE" and last.args[1].startswith(f"{API_BASE}/runtimes/mc-")
+    assert last.args[:2] == ("GET", f"{API_BASE}/runtimes/mc-abc")
+
+
+def test_a_first_create_answered_already_exists_is_an_error():
+    """Only a repeat of our own request can meet our own runtime id."""
+    key = SPECS["runtimeSpecs"][1]["key"]
+    api, _ = _api([_response(200, {"name": "operations/op-1", "done": True, "error": {"code": 6, "message": "exists"}})])
+
+    with pytest.raises(ColabApiError) as exc:
+        api.create_runtime(key, runtime_id="mc-abc", request_id="req-1", read_timeout=30.0, deadline_seconds=60)
+
+    assert exc.value.status == "ALREADY_EXISTS"
+
+
+def test_runtime_exists_reads_404_as_absent():
+    api, _ = _api([_response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}}), _response(200, _runtime())])
+
+    assert api.runtime_exists("runtimes/mc-abc") is False
+    assert api.runtime_exists("runtimes/mc-abc") is True
+
+
+def test_a_runtime_that_still_exists_after_its_delete_is_reported_as_possibly_billing():
+    allocator, _, session, tunnel = _allocator(
+        [
+            _response(200, SPECS),
+            requests.exceptions.ReadTimeout("stalled create"),
+            _response(200, {}),
+            _response(200, _runtime()),
+        ],
+        [],
+    )
+    with pytest.raises(requests.exceptions.ReadTimeout) as exc:
+        allocator.assign(
+            tunnel, variant=Variant.GPU, accelerator=Accelerator.L4,
+            shape=Shape.STANDARD, read_timeout=30.0, on_requested=lambda _n: None,
+        )
+
+    assert [c.args[0] for c in session.request.call_args_list[-2:]] == ["DELETE", "GET"]
+    assert exc.value.api_runtime.startswith("runtimes/mc-")
+    assert exc.value.api_runtime_deleted is False

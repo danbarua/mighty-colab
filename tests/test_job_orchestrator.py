@@ -3023,3 +3023,21 @@ def test_provision_stores_a_listed_assignment_like_a_tunnel_assignment(tmp_path)
 
     stored = orch.session_state
     assert (stored.variant, stored.accelerator, stored.machine_shape) == ("DEFAULT", "NONE", "STANDARD")
+
+
+def test_a_failed_api_attempt_records_its_runtime_name_and_whether_it_was_deleted(tmp_path):
+    ref = []
+    error = requests.exceptions.ReadTimeout("stalled create")
+    error.api_runtime = "runtimes/mc-first"
+    error.api_runtime_deleted = False
+    allocator = _RecordingAllocator(ref, error=error)
+    spec = _spec(accelerator=Accelerator(prefer=["L4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    with pytest.raises(PhaseError):
+        orch.provision()
+
+    [attempt] = orch.env.provision_attempts
+    assert attempt.api_runtime == "runtimes/mc-first"
+    assert attempt.api_runtime_deleted is False

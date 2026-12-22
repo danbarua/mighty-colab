@@ -20,13 +20,14 @@ Live CPU probe on 2026-12-22, with a runtime created through the REST API and th
 - The tunnel keep-alive ping and `unassign(endpoint)` both succeeded on the runtime. After `unassign`, `GET /v1beta/runtimes/{id}` returned 404.
 - `runtimeId` and `requestId` were accepted. The create Operation was not done on return and completed on the first poll.
 
-Live `job apply --allocator api --no-keepalive` on CPU, three runs:
+Live `job apply --allocator api --no-keepalive` on CPU, two runs:
 
-- First run: provision failed before any create (`KeyError`), because `resolve_runtime_options` returns shape `None` for the standard shape. This was fixed before the change shipped.
-- Second run: the runtime was created and its endpoint matched. Verify then failed with `RuntimeError: Connection was lost` (`retry_same`): the kernel websocket connected 39 s after the kernel was created, past verify's wait. The VM was released.
-- Third run: the workload succeeded, `runner.log` was copied, and the VM was released.
+- One run: the runtime was created and its endpoint matched. Verify then failed with `RuntimeError: Connection was lost` (`retry_same`): the kernel websocket connected 39 s after the kernel was created, past verify's wait. The VM was released. The cause is not established.
+- One run: the workload succeeded, `runner.log` was copied, and the VM was released.
 
-The same plan through the tunnel succeeded once. A separate probe on a new API runtime ran a kernel execute in 1.6 to 2.8 s with either token, so the slow websocket in the second run is not explained by the token. GPU allocation through `--allocator api` has not been run under `job apply`. The L4 that `create_runtime` allocated on 2026-12-22 was created through Google's hosted MCP server, not this code.
+The same plan through the tunnel succeeded once. A separate probe on a new API runtime ran a kernel execute in 1.6 to 2.8 s with either token, so the token does not explain the slow websocket.
+
+Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`, and whether a runtime deleted before its create finished appears later. The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`. GPU allocation through `--allocator api` has not been run under `job apply`. The L4 that `create_runtime` allocated on 2026-12-22 was created through Google's hosted MCP server, not this code.
 
 ### 2026-10-06: An envelope with fields this CLI does not define is readable
 

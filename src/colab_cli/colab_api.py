@@ -235,18 +235,32 @@ class ColabApiClient:
         created: the same request (same `runtime_id` and `request_id`) is sent
         again, which waits for the same runtime. Past `deadline_seconds` this
         raises DEADLINE_EXCEEDED.
+
+        The API answers a create for an existing `runtime_id` with
+        ALREADY_EXISTS. `runtime_id` is random and used for one runtime only,
+        so on a repeated request ALREADY_EXISTS means the first request
+        created it, and the runtime is fetched with `runtimes.get`. On the
+        first request it is an error.
         """
         deadline = time.monotonic() + deadline_seconds
         params = {"runtimeId": runtime_id, "requestId": request_id}
+        name = f"runtimes/{runtime_id}"
+        posts = 0
         while True:
-            op = self._request(
-                "POST", "runtimes", read_timeout=read_timeout, params=params,
-                json={"runtimeSpec": spec_key},
-            )
+            posts += 1
+            try:
+                op = self._request(
+                    "POST", "runtimes", read_timeout=read_timeout, params=params,
+                    json={"runtimeSpec": spec_key},
+                )
+            except ColabApiError as error:
+                if posts > 1 and error.status == "ALREADY_EXISTS":
+                    return self._request("GET", name, read_timeout=read_timeout)
+                raise
             while not op.get("done"):
                 if time.monotonic() >= deadline:
                     raise ColabApiError(
-                        f"runtimes/{runtime_id} was not ready within {deadline_seconds:g} s",
+                        f"{name} was not ready within {deadline_seconds:g} s",
                         status="DEADLINE_EXCEEDED",
                     )
                 time.sleep(self.poll_interval)
@@ -254,14 +268,26 @@ class ColabApiClient:
             error = op.get("error")
             if not error:
                 return op["response"]
-            failure = _error_from_status(error, None, f"create runtimes/{runtime_id}")
+            failure = _error_from_status(error, None, f"create {name}")
+            if posts > 1 and failure.status == "ALREADY_EXISTS":
+                return self._request("GET", name, read_timeout=read_timeout)
             if failure.status == "DEADLINE_EXCEEDED" and time.monotonic() < deadline:
                 _logger.info(
-                    "create runtimes/%s returned DEADLINE_EXCEEDED; sending the same request again",
-                    runtime_id,
+                    "create %s returned DEADLINE_EXCEEDED; sending the same request again", name
                 )
                 continue
             raise failure
+
+    def runtime_exists(self, name: str, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT) -> bool:
+        """Whether `runtimes.get` finds `name`; a 404 is False, any other
+        error raises."""
+        try:
+            self._request("GET", name, read_timeout=read_timeout)
+        except ColabApiError as error:
+            if error.http_status == 404:
+                return False
+            raise
+        return True
 
     def delete_runtime(self, name: str, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT) -> None:
         self._request("DELETE", name, read_timeout=read_timeout, params={"allowMissing": "true"})
@@ -338,21 +364,33 @@ class ApiAllocator:
             )
             proxy_url = runtime["connectionInfo"]["url"]
             assignment = self._listed_assignment(tunnel_client, proxy_url)
-        except BaseException:
-            self._delete_after_failure(name)
+        except BaseException as error:
+            error.api_runtime = name
+            error.api_runtime_deleted = self._delete_after_failure(name)
             raise
         if assignment is None:
             deleted = self._delete_after_failure(name)
-            raise ColabApiError(
+            failure = ColabApiError(
                 f"{name} was created, but no tunnel assignment has its proxy URL; "
-                + ("the runtime was deleted" if deleted else "deleting the runtime failed"),
+                + ("the runtime was deleted" if deleted else "the runtime may still exist and be billing"),
                 retry_class=RetryClass.DO_NOT_RETRY,
             )
+            failure.api_runtime = name
+            failure.api_runtime_deleted = deleted
+            raise failure
         return assignment
 
     def _delete_after_failure(self, name: str) -> bool:
+        """Delete `name` and confirm with `runtimes.get` that it is gone.
+        Returns True only when the runtime is confirmed absent."""
         try:
             self.api.delete_runtime(name)
+            if self.api.runtime_exists(name):
+                _logger.warning(
+                    "%s still exists after its delete, following a failed allocation; "
+                    "the runtime may be billing", name,
+                )
+                return False
             _logger.warning("deleted %s after its allocation failed", name)
             return True
         except Exception as error:  # noqa: BLE001 - the original failure propagates
