@@ -71,8 +71,10 @@ class _LockedFileStore:
         # process are merged into a single reentrant lock, whose reentrancy
         # guard then raises RuntimeError when two threads contend for the write
         # lock. We want them to actually serialize via the underlying file lock.
-        self._rwlock = filelock.ReadWriteLock(self.lock_path, is_singleton=False)
+        # ReadWriteLock opens its SQLite lock file when it is constructed, so
+        # the directory must exist first.
         self._ensure_dir()
+        self._rwlock = filelock.ReadWriteLock(self.lock_path, is_singleton=False)
 
     def _ensure_dir(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
