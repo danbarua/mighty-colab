@@ -10,6 +10,18 @@ below corresponds to a tag of the same name.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-22
+
+### Added
+
+- **`--assign-timeout SECONDS` on `new`, `run` and `job apply`.** This sets how long the CLI waits for Colab to answer each VM allocation request. The default stays 30 s. When an allocation times out in `job apply`, the failure hint suggests a higher value. The MCP `new` and `run` tools accept it too. (#96)
+
+### Fixed
+
+- **`--debug` no longer writes credentials to the log.** Request headers, response bodies and URLs are logged with OAuth bearer tokens, XSRF tokens, the runtime proxy token and other credential values replaced by `<redacted>`. `colab.log` is created readable only by its owner, and an existing log readable by others is restricted, with a warning. File-command errors (`ls`, `upload`, `download`, `rm`, `sync`) no longer include the URL that carries the proxy token. (#94)
+- **Credential files are readable only by their owner.** `~/.config/colab-cli/` is kept at mode 0700, and `token.json`, `sessions.json` and `settings.json` at 0600. An existing install is changed on the next command, with a warning that names each file and its old mode. (#95)
+- **The MCP server works with typer 0.29.** The `typer<0.29` pin from 0.8.2 is removed. (#93)
+
 ## [0.8.2] - 2026-12-21
 
 ### Fixed
@@ -533,7 +545,8 @@ below corresponds to a tag of the same name.
 - The experimental `colab-mcp` git submodule, superseded by the hand-rolled
   MCP server above.
 
-[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/danbarua/mighty-colab/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/danbarua/mighty-colab/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/danbarua/mighty-colab/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/danbarua/mighty-colab/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/danbarua/mighty-colab/compare/v0.5.0...v0.8.0
