@@ -2925,3 +2925,119 @@ def test_a_timed_out_assign_hints_at_a_longer_assign_timeout(tmp_path):
         orch.provision()
 
     assert any("--assign-timeout" in h and "45" in h for h in exc.value.hints)
+
+
+class _RecordingAllocator:
+    """An API allocator that records its calls and what the envelope held
+    when the runtime name was reported."""
+
+    def __init__(self, orch_ref, result=None, error=None):
+        self.orch_ref = orch_ref
+        self.result = result
+        self.error = error
+        self.calls = []
+        self.envelope_at_request = None
+
+    def assign(self, tunnel_client, **kw):
+        self.calls.append((tunnel_client, kw))
+        kw["on_requested"]("runtimes/mc-test")
+        orch = self.orch_ref[0]
+        self.envelope_at_request = orch.store.read_envelope(orch.job_id)
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def test_provision_with_an_api_allocator_records_the_runtime_before_the_create(tmp_path):
+    ref = []
+    allocator = _RecordingAllocator(ref, result=_cpu_assignment("m-s-api"))
+    client = MagicMock()
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, client=client, allocator=allocator, assign_timeout=45.0)
+    ref.append(orch)
+
+    orch.provision()
+
+    client.assign.assert_not_called()
+    [(tunnel_client, kw)] = allocator.calls
+    assert tunnel_client is client
+    assert kw["read_timeout"] == 45.0
+    assert allocator.envelope_at_request.api_runtime == "runtimes/mc-test"
+    assert orch.env.allocator == "api"
+    assert orch.env.endpoint == "m-s-api"
+    assert orch.env.api_runtime == "runtimes/mc-test"
+
+
+def test_an_api_create_error_is_recorded_with_its_retry_class(tmp_path):
+    from colab_cli.colab_api import ColabApiError
+
+    ref = []
+    error = ColabApiError("create runtimes/mc-test: no capacity", status="FAILED_PRECONDITION", reason="NO_CAPACITY")
+    allocator = _RecordingAllocator(ref, error=error)
+    spec = _spec(accelerator=Accelerator(prefer=["L4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    with pytest.raises(PhaseError) as exc:
+        orch.provision()
+
+    assert exc.value.retry_class is RetryClass.RETRY_DIFFERENT
+    [attempt] = orch.env.provision_attempts
+    assert "FAILED_PRECONDITION" in attempt.error and "NO_CAPACITY" in attempt.error
+    assert attempt.retry_class is RetryClass.RETRY_DIFFERENT
+
+
+def test_a_tunnel_allocation_leaves_the_allocator_fields_out_of_the_envelope(tmp_path):
+    client = MagicMock()
+    client.assign.return_value = _cpu_assignment("m-s-cpu")
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, client=client)
+
+    orch.provision()
+
+    dumped = json.loads(orch.env.model_dump_json())
+    assert "allocator" not in dumped and "api_runtime" not in dumped
+
+
+def test_provision_stores_a_listed_assignment_like_a_tunnel_assignment(tmp_path):
+    """The API allocator returns a real ListedAssignment, whose variant and
+    machine shape are enums; the stored session must hold their names."""
+    from colab_cli.client import ListedAssignment
+
+    listed = ListedAssignment.model_validate(
+        {
+            "accelerator": "NONE",
+            "endpoint": "m-s-api",
+            "variant": 0,
+            "machineShape": 0,
+            "runtimeProxyInfo": {"token": "FAKE", "tokenExpiresInSeconds": 3600, "url": "https://u"},
+        }
+    )
+    ref = []
+    allocator = _RecordingAllocator(ref, result=listed)
+    spec = _spec(accelerator=Accelerator(prefer=[], accept_cpu=True))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    orch.provision()
+
+    stored = orch.session_state
+    assert (stored.variant, stored.accelerator, stored.machine_shape) == ("DEFAULT", "NONE", "STANDARD")
+
+
+def test_a_failed_api_attempt_records_its_runtime_name_and_whether_it_was_deleted(tmp_path):
+    ref = []
+    error = requests.exceptions.ReadTimeout("stalled create")
+    error.api_runtime = "runtimes/mc-first"
+    error.api_runtime_deleted = False
+    allocator = _RecordingAllocator(ref, error=error)
+    spec = _spec(accelerator=Accelerator(prefer=["L4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, allocator=allocator)
+    ref.append(orch)
+
+    with pytest.raises(PhaseError):
+        orch.provision()
+
+    [attempt] = orch.env.provision_attempts
+    assert attempt.api_runtime == "runtimes/mc-first"
+    assert attempt.api_runtime_deleted is False

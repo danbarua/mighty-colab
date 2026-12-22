@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional
 import typer
 from typing_extensions import Annotated
 
+from enum import Enum
 from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
 from colab_cli.common import build_envelope, emit_json
 from colab_cli.envelopes import (
@@ -145,6 +146,13 @@ def _new_job_id(name: str) -> str:
     return f"{name}-{stamp}-{uuid.uuid4().hex[:6]}"
 
 
+class Allocator(str, Enum):
+    """How `job apply` allocates its VM."""
+
+    TUNNEL = "tunnel"  # /tun/m/assign, the endpoint the Colab web UI uses
+    API = "api"  # the Colab API, colaboratory.googleapis.com
+
+
 def spawn_apply_async(
     *,
     plan_file: Optional[str],
@@ -154,6 +162,7 @@ def spawn_apply_async(
     log_path: str,
     keep_alive: bool = True,
     assign_timeout: Optional[float] = None,
+    allocator: Allocator = Allocator.TUNNEL,
     auth_provider=None,
     config_path: Optional[str] = None,
 ) -> int:
@@ -184,6 +193,8 @@ def spawn_apply_async(
         args.append("--no-keepalive")
     if assign_timeout is not None:
         args.extend(["--assign-timeout", str(assign_timeout)])
+    if allocator is not Allocator.TUNNEL:
+        args.extend(["--allocator", allocator.value])
     return _spawn_detached(args, log_path, auth_provider, config_path)
 
 
@@ -535,6 +546,20 @@ def apply(
         ),
     ] = False,
     assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
+    allocator: Annotated[
+        Allocator,
+        typer.Option(
+            "--allocator",
+            case_sensitive=False,
+            help=(
+                "How to allocate the VM: `tunnel` (/tun/m/assign, the default) "
+                "or `api` (the Colab API's create_runtime). `api` needs a quota "
+                "project with colaboratory.googleapis.com enabled, from "
+                "GOOGLE_CLOUD_QUOTA_PROJECT or `quota_project` in settings.json. "
+                "Recorded in the envelope as allocator."
+            ),
+        ),
+    ] = Allocator.TUNNEL,
 ):
     """Execute a plan: provision through teardown.
 
@@ -546,6 +571,19 @@ def apply(
     from colab_cli.job.transport import JobTransport
 
     store = _store()
+
+    api_allocator = None
+    if allocator is Allocator.API:
+        from colab_cli.colab_api import ApiAllocator, QuotaProjectMissing, api_client_for
+
+        try:
+            api_client = api_client_for(state)
+        except QuotaProjectMissing as error:
+            _emit_command_message(
+                "apply", f"[colab] {error}", reason="quota_project_missing"
+            )
+            raise typer.Exit(1) from None
+        api_allocator = ApiAllocator(api_client)
 
     if run_async:
         # Resolve just enough to know where the log goes and what to
@@ -582,6 +620,7 @@ def apply(
             log_path=log_path,
             keep_alive=not no_keepalive,
             assign_timeout=assign_timeout,
+            allocator=allocator,
             auth_provider=state.auth_provider,
             config_path=state.config_path,
         )
@@ -766,6 +805,7 @@ def apply(
         auth_provider=state.auth_provider,
         config_path=state.config_path,
         assign_timeout=assign_timeout,
+        allocator=api_allocator,
     )
     # Recorded before the first envelope write, so a detached
     # `job status --poll` that finishes the job honours it too.
@@ -1118,6 +1158,8 @@ def _release(env, state, failure: str) -> None:
     failure, a hint starting with `failure` keeps the error detail."""
     if not env.endpoint:
         env.cleanup = Cleanup.ALREADY_ABSENT
+        if env.api_runtime:
+            _release_api_runtime(env, state, failure)
         return
     env.cleanup, detail = release_assignment(state.client, env.endpoint)
     env.compute_units_at_release = read_compute_units(state.client, env, "release")
@@ -1127,6 +1169,22 @@ def _release(env, state, failure: str) -> None:
         env.hints.append(
             f"{failure} ({detail}); endpoint {env.endpoint} may still be billing"
         )
+
+
+def _release_api_runtime(env, state, failure: str) -> None:
+    """Delete the Colab API runtime of a job that recorded no tunnel
+    endpoint, and record the outcome in `env.cleanup`."""
+    from colab_cli.colab_api import QuotaProjectMissing, api_client_for, release_api_runtime
+
+    try:
+        api_client = api_client_for(state)
+    except QuotaProjectMissing as error:
+        env.cleanup, detail = Cleanup.FAILED, str(error)
+    else:
+        env.cleanup, detail = release_api_runtime(api_client, env.api_runtime)
+    if env.cleanup is Cleanup.FAILED:
+        env.record_failure(Phase.CLEANUP)
+        env.hints.append(f"{failure} ({detail}); {env.api_runtime} may still be billing")
 
 
 def _forget_session(env, state) -> None:

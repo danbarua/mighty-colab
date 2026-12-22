@@ -9,6 +9,26 @@ request and `issue #N` an issue in `danbarua/mighty-colab`.
 The other documents in `docs/job/` describe the current system. This one
 records what changed and what each claim rests on.
 
+### 2026-12-22: `job apply --allocator api` allocates through the Colab API
+
+On 2026-12-22 every `POST /tun/m/assign` for L4 and A100 returned HTTP 503 after about 30 s, while the Colab API's `create_runtime` allocated an L4. `--allocator api` creates the runtime through `POST /v1beta/runtimes` and then uses the tunnel assignment that the runtime also gets. (PR #98)
+
+Live CPU probe on 2026-12-22, with a runtime created through the REST API and then released:
+
+- The created runtime appeared in `GET /tun/m/assignments`. The listed `runtimeProxyInfo.url` was identical to `connectionInfo.url`. The listed `endpoint` (`m-s-…`) is not the runtime id, and the listed proxy token differs from `connectionInfo.token`.
+- The Contents API listing and a kernel execute worked with either token.
+- The tunnel keep-alive ping and `unassign(endpoint)` both succeeded on the runtime. After `unassign`, `GET /v1beta/runtimes/{id}` returned 404.
+- `runtimeId` and `requestId` were accepted. The create Operation was not done on return and completed on the first poll.
+
+Live `job apply --allocator api --no-keepalive` on CPU, two runs:
+
+- One run: the runtime was created and its endpoint matched. Verify then failed with `RuntimeError: Connection was lost` (`retry_same`): the kernel websocket connected 39 s after the kernel was created, past verify's wait. The VM was released. The cause is not established.
+- One run: the workload succeeded, `runner.log` was copied, and the VM was released.
+
+The same plan through the tunnel succeeded once. A separate probe on a new API runtime ran a kernel execute in 1.6 to 2.8 s with either token, so the token does not explain the slow websocket.
+
+Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`, and whether a runtime deleted before its create finished appears later. The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`. GPU allocation through `--allocator api` has not been run under `job apply`. The L4 that `create_runtime` allocated on 2026-12-22 was created through Google's hosted MCP server, not this code.
+
 ### 2026-10-06: An envelope with fields this CLI does not define is readable
 
 The envelope models rejected unknown fields, a setting the first `job`

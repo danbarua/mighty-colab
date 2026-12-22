@@ -138,7 +138,11 @@ def _failed_assign(want: str, error: BaseException) -> ProvisionAttempt:
     from colab_cli.client import response_body_if_json
     from colab_cli.utils import get_status_code
 
+    from colab_cli.colab_api import ColabApiError
+
     status = get_status_code(error)
+    if isinstance(error, ColabApiError):
+        status = error.http_status
     raw_body = getattr(error, "response_body", None) or ""
     body = response_body_if_json(error, limit=len(raw_body))
     if body is not None:
@@ -162,9 +166,15 @@ def _failed_assign(want: str, error: BaseException) -> ProvisionAttempt:
         http_status=status,
         error=describe_error(error),
         body=body,
-        retry_class=verdict.assign_retry_class(
-            status, isinstance(error, requests.exceptions.RequestException)
+        retry_class=(
+            error.retry_class
+            if isinstance(error, ColabApiError)
+            else verdict.assign_retry_class(
+                status, isinstance(error, requests.exceptions.RequestException)
+            )
         ),
+        api_runtime=getattr(error, "api_runtime", None),
+        api_runtime_deleted=getattr(error, "api_runtime_deleted", None),
     )
 
 
@@ -285,6 +295,7 @@ class Orchestrator:
         auth_provider=None,
         config_path: Optional[str] = None,
         assign_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT,
+        allocator=None,
     ):
         self.plan = plan
         self.spec: JobSpec = plan.spec
@@ -299,6 +310,9 @@ class Orchestrator:
         self.config_path = config_path
         # Read timeout, in seconds, of each assign request in provision().
         self.assign_timeout = assign_timeout
+        # A `colab_api.ApiAllocator` for `job apply --allocator api`; None
+        # allocates through `client.assign` (/tun/m/assign).
+        self.allocator = allocator
 
         self.env = JobEnvelope(
             cli_version=get_app_version(),
@@ -306,6 +320,8 @@ class Orchestrator:
             job_id=self.job_id,
             phase=Phase.PLAN,
         )
+        if allocator is not None:
+            self.env.allocator = "api"
         self.session_state = None
         self._runtime = None
         result_channel = getattr(getattr(self.spec, "control", None), "result", None)
@@ -398,13 +414,23 @@ class Orchestrator:
                     tpu=want if is_tpu else None,
                     high_mem=False,
                 )
-                res = self.client.assign(
-                    uuid.uuid4(),
-                    variant=variant,
-                    accelerator=accelerator,
-                    shape=shape,
-                    read_timeout=self.assign_timeout,
-                )
+                if self.allocator is not None:
+                    res = self.allocator.assign(
+                        self.client,
+                        variant=variant,
+                        accelerator=accelerator,
+                        shape=shape,
+                        read_timeout=self.assign_timeout,
+                        on_requested=self._record_api_runtime,
+                    )
+                else:
+                    res = self.client.assign(
+                        uuid.uuid4(),
+                        variant=variant,
+                        accelerator=accelerator,
+                        shape=shape,
+                        read_timeout=self.assign_timeout,
+                    )
             except TooManyAssignmentsError as e:
                 # Not a capacity problem and not fixable by asking for a
                 # different accelerator -- the account is already at its
@@ -467,7 +493,7 @@ class Orchestrator:
                 endpoint=res.endpoint,
                 variant=res.variant.name,
                 accelerator=granted,
-                machine_shape=getattr(res, "machine_shape", "STANDARD"),
+                machine_shape=_machine_shape_name(res),
             )
             # Endpoint must be durable before keep-alive or any later
             # fallible step: a crash here is recoverable from envelope.json.
@@ -514,6 +540,13 @@ class Orchestrator:
             retry,
             hints,
         )
+
+    def _record_api_runtime(self, name: str) -> None:
+        """Persist the Colab API runtime name before its create request is
+        sent: if this process dies before the endpoint is recorded, cleanup
+        can still delete the runtime by name."""
+        self.env.api_runtime = name
+        self._persist()
 
     def _start_keep_alive(self) -> None:
         """Store the session and own the TFE daemon for this assignment.
@@ -1424,6 +1457,21 @@ class Orchestrator:
             self._stop_keep_alive()
             self._drop_session()
             self.env.cleanup = Cleanup.ALREADY_ABSENT
+            if self.env.api_runtime and self.allocator is not None:
+                # The allocator deletes a runtime whose allocation failed;
+                # this repeats that deletion (a missing runtime is not an
+                # error) in case it failed or never ran.
+                from colab_cli.colab_api import release_api_runtime
+
+                self.env.cleanup, detail = release_api_runtime(
+                    self.allocator.api, self.env.api_runtime
+                )
+                if detail:
+                    self.env.record_failure(Phase.CLEANUP)
+                    self.env.hints.append(
+                        f"teardown failed ({detail}); {self.env.api_runtime} may "
+                        "still be billing -- retry with `mighty-colab job destroy`"
+                    )
             self._persist()
             return
         if leave:
@@ -1870,6 +1918,18 @@ def raw_verdict(result: dict) -> str:
     itself cannot be absorbed."""
     fields = ("schema_version", "workload", "exit_code", "signal", "offload", "phase")
     return " ".join(f"{name}={result.get(name)!r}" for name in fields if name in result)
+
+
+def _machine_shape_name(assignment) -> str:
+    """The machine shape as `SessionState` stores it ("STANDARD" or
+    "HIGH_RAM"). A tunnel assign response has no shape; a listed
+    assignment (the Colab API allocator's result) carries a `Shape`."""
+    from colab_cli.client import Shape
+
+    shape = getattr(assignment, "machine_shape", None)
+    if isinstance(shape, Shape):
+        return shape.name
+    return shape or Shape.STANDARD.name
 
 
 def _listed_endpoint(assignment) -> Optional[str]:

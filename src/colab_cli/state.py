@@ -65,6 +65,9 @@ class Settings(BaseModel):
     enable_update_check: bool = True
     # Highest version seen on the update source; cached for the banner.
     latest_version: Optional[str] = None
+    # Google Cloud project sent as x-goog-user-project to the Colab API
+    # (`job apply --allocator api`). GOOGLE_CLOUD_QUOTA_PROJECT overrides it.
+    quota_project: Optional[str] = None
 
 
 class _LockedFileStore:

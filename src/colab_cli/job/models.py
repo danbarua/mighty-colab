@@ -558,6 +558,11 @@ class ProvisionAttempt(EnvelopeRecord):
     # page that carries no detail).
     body: Optional[str] = None
     retry_class: Optional[RetryClass] = None
+    # `--allocator api`: the runtime this attempt created or named, and
+    # whether it was confirmed deleted after the attempt failed. Omitted
+    # for a tunnel attempt.
+    api_runtime: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
+    api_runtime_deleted: Optional[bool] = Field(default=None, exclude_if=lambda value: value is None)
 
     @property
     def summary(self) -> str:
@@ -657,6 +662,15 @@ class JobEnvelope(EnvelopeRecord):
     # pinged the assignment, and `job status` does not respawn a daemon for
     # the job. Omitted from the serialized envelope when false.
     keep_alive_disabled: bool = Field(default=False, exclude_if=lambda value: not value)
+    # How provision allocated the VM: "tunnel" (/tun/m/assign) or "api"
+    # (the Colab API, `job apply --allocator api`). Omitted when "tunnel".
+    allocator: Literal["tunnel", "api"] = Field(
+        default="tunnel", exclude_if=lambda value: value == "tunnel"
+    )
+    # The Colab API runtime name (`runtimes/{id}`), recorded before the
+    # create request is sent, so a VM whose tunnel endpoint was never
+    # recorded can still be deleted. Omitted when no API runtime was named.
+    api_runtime: Optional[str] = Field(default=None, exclude_if=lambda value: value is None)
     attempt: int = 1
     next_poll_after: int = 15
 

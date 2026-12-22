@@ -4212,3 +4212,93 @@ def test_apply_gives_the_assign_timeout_to_the_orchestrator(
     )
 
     assert seen["assign_timeout"] == 75.0
+
+
+@pytest.mark.parametrize("allocator, present", [("tunnel", False), ("api", True)])
+def test_async_apply_passes_the_allocator_to_the_detached_apply(monkeypatch, allocator, present):
+    import colab_cli.commands.job as job_command
+
+    seen = {}
+    monkeypatch.setattr(
+        job_command, "_spawn_detached", lambda args, *_a: seen.setdefault("args", args) and 7
+    )
+
+    job_command.spawn_apply_async(
+        plan_file="plan.json",
+        job_id_opt=None,
+        timeout=None,
+        leave_up=False,
+        keep_alive=True,
+        allocator=job_command.Allocator(allocator),
+        log_path="apply.log",
+    )
+
+    args = seen["args"]
+    if present:
+        assert args[args.index("--allocator") + 1] == "api"
+    else:
+        assert "--allocator" not in args
+
+
+def test_apply_with_the_api_allocator_and_no_quota_project_fails_before_provisioning(
+    tmp_path, monkeypatch, mock_common_state
+):
+    from colab_cli.state import Settings
+
+    monkeypatch.delenv("GOOGLE_CLOUD_QUOTA_PROJECT", raising=False)
+    mock_common_state.settings_store.load.return_value = Settings()
+    provisioned = []
+
+    def provision(self):
+        provisioned.append(True)
+
+    result, _calls = _apply_with(
+        monkeypatch, tmp_path, mock_common_state, provision=provision, _args=["--allocator", "api"],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert provisioned == []
+    assert "quota_project_missing" in result.output
+    assert "GOOGLE_CLOUD_QUOTA_PROJECT" in result.output
+
+
+def test_apply_with_the_api_allocator_gives_the_orchestrator_an_api_allocator(
+    tmp_path, monkeypatch, mock_common_state
+):
+    from types import SimpleNamespace
+
+    from colab_cli.colab_api import ApiAllocator
+
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "test-quota-project")
+    seen = {}
+
+    def provision(self):
+        seen["allocator"] = self.allocator
+        self.session_state = SimpleNamespace(name="phases", url="https://vm", token="x")
+        self.env.endpoint = "m-test"
+
+    result, _calls = _apply_with(
+        monkeypatch, tmp_path, mock_common_state, provision=provision, _args=["--allocator", "api"],
+    )
+
+    assert "allocator" in seen, result.output
+    assert isinstance(seen["allocator"], ApiAllocator)
+    assert seen["allocator"].api.quota_project == "test-quota-project"
+
+
+def test_release_of_a_job_with_an_api_runtime_and_no_endpoint_deletes_the_runtime(monkeypatch):
+    import colab_cli.commands.job as job_command
+    from colab_cli.job.models import Cleanup, JobEnvelope
+
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "test-quota-project")
+    deleted = []
+    monkeypatch.setattr(
+        "colab_cli.colab_api.ColabApiClient.delete_runtime", lambda self, name: deleted.append(name)
+    )
+    env = JobEnvelope(job_id="j1", allocator="api", api_runtime="runtimes/mc-test")
+    state = MagicMock()
+
+    job_command._release(env, state, "forced release failed")
+
+    assert deleted == ["runtimes/mc-test"]
+    assert env.cleanup is Cleanup.RELEASED
