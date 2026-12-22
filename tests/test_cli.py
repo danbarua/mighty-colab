@@ -18,6 +18,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
+from colab_cli.common import _strip_ansi
 from colab_cli.cli import app
 from colab_cli.client import (
     Assignment,
@@ -764,3 +765,34 @@ def test_cli_new_non_400_error_propagates(mock_client, mock_store):
     # Should not present the 400-specific friendly text
     assert "quota" not in result.output.lower()
     mock_store.add.assert_not_called()
+
+
+def _new_assignment():
+    mock_res = MagicMock()
+    mock_res.__class__ = PostAssignmentResponse
+    mock_res.runtime_proxy_info.token = "t1"
+    mock_res.runtime_proxy_info.url = "u1"
+    mock_res.endpoint = "e1"
+    return mock_res
+
+
+@pytest.mark.parametrize("args, expected", [([], 30.0), (["--assign-timeout", "120"], 120.0)])
+def test_new_passes_the_assign_timeout_to_the_client(mock_client, mock_store, args, expected):
+    mock_client.assign.return_value = _new_assignment()
+
+    result = runner.invoke(app, ["new", "-s", "s", "--no-keepalive", *args])
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.assign.call_args.kwargs["read_timeout"] == expected
+
+
+@pytest.mark.parametrize("command", [["new", "-s", "s"], ["run", "x.py"], ["job", "apply", "plan.json"]])
+@pytest.mark.parametrize("value", ["0", "-5"])
+def test_an_assign_timeout_below_one_second_is_rejected(mock_client, command, value):
+    result = runner.invoke(app, [*command, "--assign-timeout", value])
+
+    assert result.exit_code == 2
+    # CI renders the usage error in color, and the escape codes split the
+    # option name; compare the text without them.
+    assert "--assign-timeout" in _strip_ansi(result.output)
+    mock_client.assign.assert_not_called()

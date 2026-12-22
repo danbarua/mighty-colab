@@ -45,7 +45,12 @@ KEEP_ALIVE_TIMEOUT = 10
 
 # Connect and read deadlines for assignment control-plane requests. Keep this
 # scoped to assign/list/unassign rather than changing unrelated endpoints.
-ASSIGNMENT_REQUEST_TIMEOUT = (10.0, 30.0)
+ASSIGNMENT_CONNECT_TIMEOUT = 10.0
+# The read timeout of the assign GET and POST. `--assign-timeout` on `new`,
+# `run` and `job apply` overrides it: allocating an accelerator can take
+# longer than 30 s.
+DEFAULT_ASSIGN_READ_TIMEOUT = 30.0
+ASSIGNMENT_REQUEST_TIMEOUT = (ASSIGNMENT_CONNECT_TIMEOUT, DEFAULT_ASSIGN_READ_TIMEOUT)
 
 
 @dataclass
@@ -337,16 +342,29 @@ class Client:
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
         shape: Optional[Shape] = None,
+        read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT,
     ) -> Union[PostAssignmentResponse, Assignment]:
+        """Get an existing assignment for `notebook_hash` or create one.
+
+        `read_timeout` is the longest wait, in seconds, for the server's
+        response to each of the two requests (the GET and the POST); the
+        connect timeout stays `ASSIGNMENT_CONNECT_TIMEOUT`.
+        """
+        timeout = (ASSIGNMENT_CONNECT_TIMEOUT, read_timeout)
         assignment = self._get_assignment(
-            notebook_hash, variant, accelerator, shape
+            notebook_hash, variant, accelerator, shape, timeout=timeout
         )
         if isinstance(assignment, Assignment):
             return assignment
 
         try:
             res = self._post_assignment(
-                notebook_hash, assignment.token, variant, accelerator, shape
+                notebook_hash,
+                assignment.token,
+                variant,
+                accelerator,
+                shape,
+                timeout=timeout,
             )
         except ColabRequestError as e:
             if get_status_code(e) == 412:
@@ -383,12 +401,13 @@ class Client:
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
         shape: Optional[Shape] = None,
+        timeout: tuple[float, float] = ASSIGNMENT_REQUEST_TIMEOUT,
     ) -> Union[GetAssignmentResponse, Assignment]:
         url = self._build_assign_url(notebook_hash, variant, accelerator, shape)
         return self._issue_request(
             url,
             schema=Union[GetAssignmentResponse, Assignment],
-            timeout=ASSIGNMENT_REQUEST_TIMEOUT,
+            timeout=timeout,
         )
 
     def _post_assignment(
@@ -398,6 +417,7 @@ class Client:
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
         shape: Optional[Shape] = None,
+        timeout: tuple[float, float] = ASSIGNMENT_REQUEST_TIMEOUT,
     ) -> PostAssignmentResponse:
         url = self._build_assign_url(notebook_hash, variant, accelerator, shape)
         headers = {COLAB_XSRF_TOKEN_HEADER["key"]: xsrf_token}
@@ -406,7 +426,7 @@ class Client:
             method="POST",
             headers=headers,
             schema=PostAssignmentResponse,
-            timeout=ASSIGNMENT_REQUEST_TIMEOUT,
+            timeout=timeout,
         )
 
     def keep_alive_assignment(self, endpoint: str):

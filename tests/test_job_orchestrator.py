@@ -2897,3 +2897,31 @@ def test_the_serialized_envelope_omits_compute_unit_readings_until_they_are_take
 
     assert "compute_units_at_provision" not in dumped
     assert "compute_units_at_release" not in dumped
+
+
+@pytest.mark.parametrize("kw, expected", [({}, 30.0), ({"assign_timeout": 90.0}, 90.0)])
+def test_provision_passes_the_assign_timeout_to_every_assign_call(tmp_path, kw, expected):
+    client = MagicMock()
+    client.assign.side_effect = [
+        requests.exceptions.ReadTimeout("stalled assign"),
+        requests.exceptions.ReadTimeout("stalled assign"),
+    ]
+    spec = _spec(accelerator=Accelerator(prefer=["T4", "L4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, client=client, **kw)
+
+    with pytest.raises(PhaseError):
+        orch.provision()
+
+    assert [c.kwargs["read_timeout"] for c in client.assign.call_args_list] == [expected, expected]
+
+
+def test_a_timed_out_assign_hints_at_a_longer_assign_timeout(tmp_path):
+    client = MagicMock()
+    client.assign.side_effect = requests.exceptions.ReadTimeout("stalled assign")
+    spec = _spec(accelerator=Accelerator(prefer=["T4"], accept_cpu=False))
+    orch = _orch(tmp_path, spec=spec, client=client, assign_timeout=45.0)
+
+    with pytest.raises(PhaseError) as exc:
+        orch.provision()
+
+    assert any("--assign-timeout" in h and "45" in h for h in exc.value.hints)

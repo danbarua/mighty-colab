@@ -4164,3 +4164,51 @@ def test_job_status_text_shows_the_compute_unit_readings():
         "  compute:    108.56 units at provision (2 assignments), 107.60 at release "
         "(1 assignment); the account's balance, updated every few minutes"
     ) in text
+
+
+@pytest.mark.parametrize("assign_timeout, expected", [(None, None), (90.0, "90.0")])
+def test_async_apply_passes_the_assign_timeout_to_the_detached_apply(
+    monkeypatch, assign_timeout, expected
+):
+    import colab_cli.commands.job as job_command
+
+    seen = {}
+    monkeypatch.setattr(
+        job_command, "_spawn_detached", lambda args, *_a: seen.setdefault("args", args) and 7
+    )
+
+    job_command.spawn_apply_async(
+        plan_file="plan.json",
+        job_id_opt=None,
+        timeout=None,
+        leave_up=False,
+        keep_alive=True,
+        assign_timeout=assign_timeout,
+        log_path="apply.log",
+    )
+
+    args = seen["args"]
+    if expected is None:
+        assert "--assign-timeout" not in args
+    else:
+        assert args[args.index("--assign-timeout") + 1] == expected
+
+
+def test_apply_gives_the_assign_timeout_to_the_orchestrator(
+    tmp_path, monkeypatch, mock_common_state
+):
+    from types import SimpleNamespace
+
+    seen = {}
+
+    def provision(self):
+        seen["assign_timeout"] = self.assign_timeout
+        self.session_state = SimpleNamespace(name="phases", url="https://vm", token="x")
+        self.env.endpoint = "m-test"
+
+    _apply_with(
+        monkeypatch, tmp_path, mock_common_state, provision=provision,
+        _args=["--assign-timeout", "75"],
+    )
+
+    assert seen["assign_timeout"] == 75.0

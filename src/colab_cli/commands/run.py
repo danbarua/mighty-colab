@@ -72,6 +72,7 @@ from colab_cli.commands.session import (
 )
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState
+from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
 from colab_cli.utils import get_status_code, is_terminal_error
 
 
@@ -234,6 +235,7 @@ def run_command(
             ),
         ),
     ] = False,
+    assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
     keep: Annotated[
         bool,
         typer.Option(
@@ -382,7 +384,11 @@ def run_command(
     typer.echo(f"[colab] Creating session '{name}'...", err=True)
     try:
         res = state.client.assign(
-            uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            shape=shape,
+            read_timeout=assign_timeout,
         )
     except Exception as e:
         # Mirror `colab new`'s friendly accelerator-quota message -- and,
@@ -400,6 +406,7 @@ def run_command(
                 "response_body": response_body_if_json(e),
                 "variant": variant.value,
                 "accelerator": accelerator.value,
+                "assign_timeout": assign_timeout,
             },
         )
         if (

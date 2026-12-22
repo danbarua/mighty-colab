@@ -382,3 +382,40 @@ def test_client_assign_url_omits_shape_for_standard(client, mock_session):
 )
 def test_resolve_assign_shape(accelerator, high_mem, expected):
     assert resolve_assign_shape(accelerator, high_mem=high_mem) == expected
+
+
+def _assign_responses(mock_session):
+    get_resp = MagicMock()
+    get_resp.ok = True
+    get_resp.text = ")]}'\n" + json.dumps(
+        {"acc": "NONE", "nbh": "nbh", "token": "FAKE-XSRF", "variant": "DEFAULT"}
+    )
+    post_resp = MagicMock()
+    post_resp.ok = True
+    post_resp.text = ")]}'\n" + json.dumps(
+        {
+            "accelerator": "NONE",
+            "endpoint": "e",
+            "runtimeProxyInfo": {"token": "FAKE", "tokenExpiresInSeconds": 1, "url": "u"},
+            "variant": 0,
+        }
+    )
+    mock_session.request.side_effect = [get_resp, post_resp]
+
+
+def test_assign_uses_a_30_second_read_timeout_by_default(client, mock_session):
+    _assign_responses(mock_session)
+
+    client.assign(uuid.uuid4())
+
+    timeouts = [c.kwargs["timeout"] for c in mock_session.request.call_args_list]
+    assert timeouts == [(10.0, 30.0), (10.0, 30.0)]
+
+
+def test_assign_read_timeout_applies_to_the_get_and_the_post(client, mock_session):
+    _assign_responses(mock_session)
+
+    client.assign(uuid.uuid4(), read_timeout=120.0)
+
+    timeouts = [c.kwargs["timeout"] for c in mock_session.request.call_args_list]
+    assert timeouts == [(10.0, 120.0), (10.0, 120.0)]

@@ -41,6 +41,7 @@ from typing import Any, Dict, List, Optional
 import typer
 from typing_extensions import Annotated
 
+from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
 from colab_cli.common import build_envelope, emit_json
 from colab_cli.envelopes import (
     JobApplyAsyncStarted,
@@ -152,6 +153,7 @@ def spawn_apply_async(
     leave_up: bool,
     log_path: str,
     keep_alive: bool = True,
+    assign_timeout: Optional[float] = None,
     auth_provider=None,
     config_path: Optional[str] = None,
 ) -> int:
@@ -180,6 +182,8 @@ def spawn_apply_async(
         args.append("--leave-up")
     if not keep_alive:
         args.append("--no-keepalive")
+    if assign_timeout is not None:
+        args.extend(["--assign-timeout", str(assign_timeout)])
     return _spawn_detached(args, log_path, auth_provider, config_path)
 
 
@@ -530,6 +534,7 @@ def apply(
             ),
         ),
     ] = False,
+    assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
 ):
     """Execute a plan: provision through teardown.
 
@@ -576,6 +581,7 @@ def apply(
             leave_up=leave_up,
             log_path=log_path,
             keep_alive=not no_keepalive,
+            assign_timeout=assign_timeout,
             auth_provider=state.auth_provider,
             config_path=state.config_path,
         )
@@ -759,6 +765,7 @@ def apply(
         emit=lambda m: typer.echo(m),
         auth_provider=state.auth_provider,
         config_path=state.config_path,
+        assign_timeout=assign_timeout,
     )
     # Recorded before the first envelope write, so a detached
     # `job status --poll` that finishes the job honours it too.
