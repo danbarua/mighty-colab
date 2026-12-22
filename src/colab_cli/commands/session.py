@@ -33,6 +33,7 @@ from colab_cli.client import (
     response_body_if_json,
     shape_display_label,
 )
+from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
 from colab_cli.utils import get_status_code
 from colab_cli.state import SessionState
 from colab_cli.runtime import ColabRuntime
@@ -276,6 +277,7 @@ def new(
             ),
         ),
     ] = False,
+    assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
 ):
     """Create a new session"""
     from colab_cli.common import build_envelope, emit_json, state
@@ -294,7 +296,11 @@ def new(
     typer.echo(f"[colab] Creating session '{name}'...")
     try:
         res = state.client.assign(
-            uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+            uuid.uuid4(),
+            variant=variant,
+            accelerator=accelerator,
+            shape=shape,
+            read_timeout=assign_timeout,
         )
     except Exception as e:
         # Assign failure is the one error that gates every `new`/`run`
@@ -313,6 +319,7 @@ def new(
                 "response_body": response_body_if_json(e),
                 "variant": variant.value,
                 "accelerator": accelerator.value,
+                "assign_timeout": assign_timeout,
             },
         )
         # The Colab backend returns 400 when the caller is not entitled to the

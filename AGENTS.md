@@ -129,6 +129,10 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   therefore treats a `ReadTimeout` as success. HTTP errors, such as a 404 for
   a deleted assignment, propagate.
 - `--no-keepalive` on `new`, `run` and `job apply` starts no daemon.
+- `--assign-timeout` on `new`, `run` and `job apply` sets the read timeout of
+  the assign GET and POST only (`Client.assign(read_timeout=...)`, default
+  `client.DEFAULT_ASSIGN_READ_TIMEOUT`). `job apply --async` forwards it to
+  the detached apply.
   Upstream removed its keep-alive pings on 2026-09-25
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,

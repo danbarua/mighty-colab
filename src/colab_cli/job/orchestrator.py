@@ -40,6 +40,7 @@ from typing import Callable, List, Optional, Tuple
 
 
 from colab_cli.auto_update import get_app_version
+from colab_cli.client import DEFAULT_ASSIGN_READ_TIMEOUT
 from colab_cli.job import RESULT_SCHEMA_VERSION, SCHEMA_VERSION
 from colab_cli.job.models import (
     ArtifactResult,
@@ -283,6 +284,7 @@ class Orchestrator:
         emit: Optional[Callable[[str], None]] = None,
         auth_provider=None,
         config_path: Optional[str] = None,
+        assign_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT,
     ):
         self.plan = plan
         self.spec: JobSpec = plan.spec
@@ -295,6 +297,8 @@ class Orchestrator:
         self.emit = emit or (lambda _m: None)
         self.auth_provider = auth_provider
         self.config_path = config_path
+        # Read timeout, in seconds, of each assign request in provision().
+        self.assign_timeout = assign_timeout
 
         self.env = JobEnvelope(
             cli_version=get_app_version(),
@@ -370,6 +374,8 @@ class Orchestrator:
         rejects unknown names; this records what was actually granted so a
         mismatch is visible in the envelope rather than in the results.
         """
+        import requests
+
         from colab_cli.client import TooManyAssignmentsError
         from colab_cli.commands.session import resolve_runtime_options
         from colab_cli.state import SessionState
@@ -382,6 +388,7 @@ class Orchestrator:
         if self.spec.accelerator.accept_cpu:
             candidates.append("NONE")
 
+        assign_timed_out = False
         for want in candidates:
             self.env.requested_accelerator = want
             try:
@@ -392,7 +399,11 @@ class Orchestrator:
                     high_mem=False,
                 )
                 res = self.client.assign(
-                    uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
+                    uuid.uuid4(),
+                    variant=variant,
+                    accelerator=accelerator,
+                    shape=shape,
+                    read_timeout=self.assign_timeout,
                 )
             except TooManyAssignmentsError as e:
                 # Not a capacity problem and not fixable by asking for a
@@ -410,6 +421,8 @@ class Orchestrator:
                     ["run `mighty-colab sessions` and stop what you are not using"],
                 ) from e
             except Exception as e:  # noqa: BLE001 - each attempt is classified
+                if isinstance(e, requests.exceptions.ReadTimeout):
+                    assign_timed_out = True
                 attempt = _failed_assign(want, e)
                 attempts.append(attempt)
                 self.emit(
@@ -488,6 +501,12 @@ class Orchestrator:
                 "genuinely useful without a GPU.",
             ],
         }.get(retry, [])
+        if assign_timed_out:
+            hints = hints + [
+                f"An assign request got no response within {self.assign_timeout:g} s "
+                "(ReadTimeout). Allocating an accelerator can take longer; retry "
+                "with a higher `job apply --assign-timeout`, for example 120."
+            ]
         raise PhaseError(
             Phase.PROVISION,
             f"no acceptable accelerator from {candidates}: "

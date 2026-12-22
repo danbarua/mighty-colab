@@ -1055,3 +1055,23 @@ def test_run_no_keepalive_starts_no_daemon(
     mock_client.keep_alive_assignment.assert_not_called()
     assert persisted["session"].keep_alive_disabled is True
     mock_client.unassign.assert_called_once_with("ep-123")
+
+
+def test_run_passes_the_assign_timeout_to_the_client(
+    mock_client,
+    mock_store,
+    mock_runtime_class,
+    mock_spawn_keep_alive,
+    assign_response,
+    script_path,
+):
+    mock_client.assign.return_value = assign_response
+    mock_runtime_class.return_value.execute_code.return_value = []
+    persisted = {}
+    mock_store.add.side_effect = lambda s: persisted.setdefault("s", s)
+    mock_store.get.side_effect = lambda name: persisted.get("s")
+
+    result = runner.invoke(app, ["run", "--assign-timeout", "90", str(script_path)])
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.assign.call_args.kwargs["read_timeout"] == 90.0

@@ -73,6 +73,11 @@ The CLI maps user flags to these backend parameters:
     - `nsa`: 1 (Standard flag observed in browser traces, typically for "next-gen session architecture").
     - `variant`: Selected from the list above.
     - `accelerator`: Selected from the list above.
+- **Timeouts**: the assign GET and POST each have a 10 s connect timeout and a read timeout that `--assign-timeout SECONDS` sets on `new`, `run` and `job apply`:
+    - The default is 30 s; the minimum is 1 s.
+    - The read timeout is the longest wait for the server's response to one request, so one assign can take up to twice the value.
+    - `unassign`, `list_assignments` and `get_ccu_info` keep `(10, 30)`. The keep-alive ping keeps its 10 s timeout, because there a `ReadTimeout` counts as success.
+    - A `ReadTimeout` is recorded in the `assign_error` history event with the `assign_timeout` that was used. In `job apply`, a provision phase with a timed-out assign adds a hint to raise `--assign-timeout`.
 - **State Persistence**: The response contains a `token` and potentially a backend URL or identifier. We will store this in a local JSON file (default `~/.config/colab-cli/sessions.json`).
     - Format: `{ "session_name": { "token": "...", "backend_url": "...", "hardware": "..." } }`
 
