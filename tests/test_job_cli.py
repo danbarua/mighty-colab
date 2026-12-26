@@ -4317,6 +4317,8 @@ def test_release_of_a_job_with_an_api_runtime_and_no_endpoint_deletes_the_runtim
     monkeypatch.setattr(
         "colab_cli.colab_api.ColabApiClient.delete_runtime", lambda self, name: deleted.append(name)
     )
+    monkeypatch.setattr("colab_cli.colab_api.ColabApiClient.unfinished_create_operation", lambda self, name: None)
+    monkeypatch.setattr("colab_cli.colab_api.ColabApiClient.runtime_exists", lambda self, name: False)
     env = JobEnvelope(job_id="j1", allocator="api", api_runtime="runtimes/mc-test")
     state = MagicMock()
 
@@ -4324,3 +4326,42 @@ def test_release_of_a_job_with_an_api_runtime_and_no_endpoint_deletes_the_runtim
 
     assert deleted == ["runtimes/mc-test"]
     assert env.cleanup is Cleanup.RELEASED
+
+
+def test_release_of_a_job_whose_api_runtime_is_still_being_created_deletes_nothing_and_fails(monkeypatch):
+    import colab_cli.commands.job as job_command
+    from colab_cli.job.models import Cleanup, JobEnvelope
+
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "test-quota-project")
+    deleted = []
+    monkeypatch.setattr(
+        "colab_cli.colab_api.ColabApiClient.delete_runtime", lambda self, name: deleted.append(name)
+    )
+    monkeypatch.setattr(
+        "colab_cli.colab_api.ColabApiClient.unfinished_create_operation",
+        lambda self, name: "operations/op-running",
+    )
+    env = JobEnvelope(job_id="j1", allocator="api", api_runtime="runtimes/mc-test")
+    state = MagicMock()
+
+    job_command._release(env, state, "forced release failed")
+
+    assert deleted == []
+    assert env.cleanup is Cleanup.FAILED
+    assert any("operations/op-running" in hint and "may still be billing" in hint for hint in env.hints)
+
+
+def test_release_of_a_job_whose_api_runtime_survives_its_delete_fails(monkeypatch):
+    import colab_cli.commands.job as job_command
+    from colab_cli.job.models import Cleanup, JobEnvelope
+
+    monkeypatch.setenv("GOOGLE_CLOUD_QUOTA_PROJECT", "test-quota-project")
+    monkeypatch.setattr("colab_cli.colab_api.ColabApiClient.delete_runtime", lambda self, name: None)
+    monkeypatch.setattr("colab_cli.colab_api.ColabApiClient.unfinished_create_operation", lambda self, name: None)
+    monkeypatch.setattr("colab_cli.colab_api.ColabApiClient.runtime_exists", lambda self, name: True)
+    env = JobEnvelope(job_id="j1", allocator="api", api_runtime="runtimes/mc-test")
+
+    job_command._release(env, MagicMock(), "forced release failed")
+
+    assert env.cleanup is Cleanup.FAILED
+    assert any("still exists after its delete" in hint for hint in env.hints)

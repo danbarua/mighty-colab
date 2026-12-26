@@ -172,6 +172,11 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
     held, `stop` deletes no runtime and exits 1 with reason
     `allocation_in_progress`, so a pending record with a free lock belongs
     to a process that has exited. Tunnel allocations take no lock.
+  - While a create operation runs, `runtimes.get` returns 404 and a delete
+    does nothing. `colab_api.delete_runtime_confirmed` deletes only when
+    `operations.list` has no unfinished create for the runtime; the
+    allocation cleanup waits up to 120 s for one, and `stop` exits 1 with
+    reason `api_runtime_create_in_progress` while one runs.
   - `stop -s <name>` deletes the runtime of a record that remains, and
     `sessions` lists such records.
 - The session record of an API allocation (`new`, `run` or `job apply`)

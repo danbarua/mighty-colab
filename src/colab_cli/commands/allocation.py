@@ -18,7 +18,8 @@ pending API runtime record before the create request. The record is removed:
 
 - when the caller writes the session record (`StateStore.add` removes a
   pending record for the same runtime in the same write);
-- when the allocation fails and the runtime is confirmed deleted;
+- when the allocation fails and the runtime is confirmed deleted, after its
+  create operation has finished;
 - when the keep-alive pre-flight fails with a missing OAuth scope and the
   VM is unassigned (`release_after_failed_preflight`).
 
@@ -35,7 +36,9 @@ before it reads the records. While an allocation holds the lock, `stop`
 deletes no runtime and exits 1 with reason `allocation_in_progress`, and a
 second `new` or `run --allocator api` for the name exits 1 with the same
 reason before any request. A pending record with a free lock therefore
-belongs to a process that has exited.
+belongs to a process that has exited. Colab can still be creating its
+runtime; `stop` then exits 1 with reason `api_runtime_create_in_progress`
+(see `colab_api.delete_runtime_confirmed`).
 """
 
 import contextlib
@@ -315,6 +318,12 @@ def _allocate_through_api(
             shape=shape,
             read_timeout=assign_timeout,
             on_requested=record_pending,
+            on_cleanup_wait=lambda message: typer.echo(
+                f"[colab] {message}. Press Ctrl-C to stop waiting: the pending record "
+                f"is then kept, and `stop -s {name}` deletes the runtime after its "
+                f"create finishes.",
+                err=True,
+            ),
         )
     except BaseException as e:
         deleted = getattr(e, "api_runtime_deleted", None)

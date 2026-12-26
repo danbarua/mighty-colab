@@ -39,7 +39,7 @@ import os
 import time
 import uuid
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 
 from colab_cli.client import (
@@ -60,6 +60,13 @@ QUOTA_PROJECT_HEADER = "x-goog-user-project"
 # then is deleted.
 CREATE_DEADLINE_SECONDS = 300.0
 CREATE_POLL_INTERVAL_SECONDS = 2.0
+# While a create operation runs, `runtimes.get` returns 404 for its runtime
+# and a delete does nothing; the runtime exists once the operation is done.
+# The cleanup after a failed allocation therefore waits this long for an
+# unfinished create before it deletes the runtime. A create that is still
+# unfinished then leaves the deletion unconfirmed, and the caller keeps its
+# record of the runtime.
+CLEANUP_CREATE_WAIT_SECONDS = 120.0
 # The tunnel listing is read this many times, CREATE_POLL_INTERVAL_SECONDS
 # apart, before a created runtime is reported as missing from it.
 LISTING_ATTEMPTS = 3
@@ -305,6 +312,34 @@ class ColabApiClient:
     def delete_runtime(self, name: str, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT) -> None:
         self._request("DELETE", name, read_timeout=read_timeout, params={"allowMissing": "true"})
 
+    def unfinished_create_operation(
+        self, name: str, read_timeout: float = DEFAULT_ASSIGN_READ_TIMEOUT
+    ) -> Optional[str]:
+        """The name of an unfinished create operation for the runtime `name`,
+        or None when `operations.list` has none. Every page is read.
+
+        Each operation's `metadata.runtime` is the runtime name. While the
+        create runs, `runtimes.get` returns 404 for the runtime and a delete
+        does nothing, so a 404 shows that the runtime is absent only when
+        this returns None.
+        """
+        page_token = None
+        while True:
+            params = {"pageToken": page_token} if page_token else {}
+            body = self._request("GET", "operations", read_timeout=read_timeout, params=params)
+            for operation in body.get("operations", []):
+                metadata = operation.get("metadata") or {}
+                if metadata.get("runtime") == name and not operation.get("done"):
+                    return operation.get("name")
+            next_token = body.get("nextPageToken")
+            if not next_token:
+                return None
+            if next_token == page_token:
+                raise ColabApiError(
+                    f"operations.list returned the page token {next_token!r} twice"
+                )
+            page_token = next_token
+
 
 def _spec_label(key: Dict[str, str]) -> str:
     return f"{key.get('accelerator')}/{key.get('variant')}/{key.get('shape')}"
@@ -360,12 +395,18 @@ class ApiAllocator:
         shape: Optional[Shape],
         read_timeout: float,
         on_requested: Callable[[str], None],
+        on_cleanup_wait: Optional[Callable[[str], None]] = None,
     ):
         """Create a runtime for the spec and return its tunnel assignment.
 
         `on_requested` receives the runtime name before the create request is
         sent, so the caller can record it. A failure after that point
-        deletes the runtime before the error propagates.
+        deletes the runtime before the error propagates, and sets
+        `api_runtime_deleted` on the error to whether the deletion is
+        confirmed. A create that has not finished is waited for first, up to
+        CLEANUP_CREATE_WAIT_SECONDS; `on_cleanup_wait` receives a message
+        when that wait starts. An interrupt during the wait propagates, and
+        the deletion is then unconfirmed.
         """
         key = self._spec_key(variant, accelerator, shape, read_timeout)
         runtime_id = f"mc-{uuid.uuid4().hex[:20]}"
@@ -379,10 +420,10 @@ class ApiAllocator:
             assignment = self._listed_assignment(tunnel_client, proxy_url)
         except BaseException as error:
             error.api_runtime = name
-            error.api_runtime_deleted = self._delete_after_failure(name)
+            error.api_runtime_deleted = self._delete_after_failure(name, on_cleanup_wait)
             raise
         if assignment is None:
-            deleted = self._delete_after_failure(name)
+            deleted = self._delete_after_failure(name, on_cleanup_wait)
             failure = ColabApiError(
                 f"{name} was created, but no tunnel assignment has its proxy URL; "
                 + ("the runtime was deleted" if deleted else "the runtime may still exist and be billing"),
@@ -393,40 +434,93 @@ class ApiAllocator:
             raise failure
         return assignment
 
-    def _delete_after_failure(self, name: str) -> bool:
-        """Delete `name` and confirm with `runtimes.get` that it is gone.
-        Returns True only when the runtime is confirmed absent."""
-        problem = delete_runtime_confirmed(self.api, name)
+    def _delete_after_failure(
+        self, name: str, on_cleanup_wait: Optional[Callable[[str], None]] = None
+    ) -> bool:
+        """Delete `name` after a failed allocation, waiting up to
+        CLEANUP_CREATE_WAIT_SECONDS for an unfinished create. Returns True
+        only when the runtime is confirmed absent."""
+        problem = delete_runtime_confirmed(
+            self.api, name, wait_for_create=CLEANUP_CREATE_WAIT_SECONDS,
+            poll_interval=self.poll_interval, on_wait=on_cleanup_wait,
+        )
         if problem is None:
             _logger.warning("deleted %s after its allocation failed", name)
             return True
-        _logger.warning("after a failed allocation, %s; the runtime may be billing", problem)
+        _logger.warning("after a failed allocation, %s; the runtime may be billing", problem.message)
         return False
 
 
-def delete_runtime_confirmed(api: ColabApiClient, name: str) -> Optional[str]:
+class UnconfirmedDeletion(NamedTuple):
+    """Why `delete_runtime_confirmed` could not confirm that a runtime is
+    gone."""
+
+    message: str
+    # The runtime's unfinished create operation, when that is the reason. The
+    # runtime cannot be deleted until the create finishes.
+    create_operation: Optional[str] = None
+
+
+def delete_runtime_confirmed(
+    api: ColabApiClient,
+    name: str,
+    *,
+    wait_for_create: float = 0.0,
+    poll_interval: Optional[float] = None,
+    on_wait: Optional[Callable[[str], None]] = None,
+) -> Optional[UnconfirmedDeletion]:
     """Delete the runtime `name` and confirm with `runtimes.get` that it is
-    gone. Returns None when the runtime is confirmed absent, otherwise a
-    description of what failed. Never raises."""
+    gone. Returns None when the runtime is confirmed absent, otherwise an
+    UnconfirmedDeletion.
+
+    The runtime is not deleted while `operations.list` has an unfinished
+    create for it, because `runtimes.get` returns 404 and a delete does
+    nothing until the create finishes. With `wait_for_create`, the create is
+    waited for up to that many seconds, polling every `poll_interval`
+    seconds (default `api.poll_interval`), and `on_wait` receives a message
+    when the wait starts. Errors are returned, not raised; an interrupt
+    (KeyboardInterrupt) propagates.
+    """
     try:
+        operation = api.unfinished_create_operation(name)
+        if operation is not None and wait_for_create > 0:
+            message = (
+                f"the create of {name} has not finished (operation {operation}); waiting up "
+                f"to {wait_for_create:g} s for it, because the runtime cannot be deleted before"
+            )
+            _logger.warning("%s", message)
+            if on_wait is not None:
+                on_wait(message)
+            interval = api.poll_interval if poll_interval is None else poll_interval
+            deadline = time.monotonic() + wait_for_create
+            while operation is not None and time.monotonic() < deadline:
+                time.sleep(interval)
+                operation = api.unfinished_create_operation(name)
+        if operation is not None:
+            return UnconfirmedDeletion(
+                f"the create of {name} has not finished (operation {operation}), so the "
+                f"runtime could not be deleted yet",
+                create_operation=operation,
+            )
         api.delete_runtime(name)
         if api.runtime_exists(name):
-            return f"{name} still exists after its delete"
+            return UnconfirmedDeletion(f"{name} still exists after its delete")
         return None
     except Exception as error:  # noqa: BLE001 - every caller records the outcome
-        return f"deleting {name} failed: {type(error).__name__}: {error}"
+        return UnconfirmedDeletion(f"deleting {name} failed: {type(error).__name__}: {error}")
 
 
 def release_api_runtime(api: ColabApiClient, name: str):
-    """Delete the runtime `name` (missing is not an error). Returns
-    `(Cleanup.RELEASED, None)`, or `(Cleanup.FAILED, description)`; never
-    raises. Used when a job recorded an API runtime but no tunnel endpoint,
-    for example after `job apply` was killed during the create."""
-    try:
-        api.delete_runtime(name)
+    """Delete the runtime `name` and confirm that it is gone, without waiting
+    for an unfinished create (see `delete_runtime_confirmed`). Returns
+    `(Cleanup.RELEASED, None)` when the runtime is confirmed absent, or
+    `(Cleanup.FAILED, description)`; never raises. Used when a job recorded
+    an API runtime but no tunnel endpoint, for example after `job apply` was
+    killed during the create; a FAILED release is retried by `job destroy`."""
+    problem = delete_runtime_confirmed(api, name)
+    if problem is None:
         return Cleanup.RELEASED, None
-    except Exception as error:  # noqa: BLE001 - every caller records the outcome
-        return Cleanup.FAILED, f"deleting {name} failed: {type(error).__name__}: {error}"
+    return Cleanup.FAILED, problem.message
 
 
 def api_client_for(state) -> ColabApiClient:

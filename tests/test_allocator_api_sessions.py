@@ -55,19 +55,41 @@ def _listed(endpoint="m-s-api", url=PROXY_URL) -> ListedAssignment:
 
 
 class FakeApi:
-    """The ColabApiClient surface ApiAllocator and `stop` use."""
+    """The ColabApiClient surface ApiAllocator and `stop` use.
+
+    With `unfinished_listings`, the runtime's create operation is reported
+    unfinished by that many `operations.list` reads. While it is unfinished,
+    a delete does nothing (it is recorded in `deletes_while_creating`, not
+    `deleted`) and `runtimes.get` returns 404, as the Colab API does.
+    """
 
     quota_project = "test-quota-project"
     poll_interval = 0.0
 
-    def __init__(self, store, *, create_error=None, delete_error=None, exists_after_delete=False):
+    def __init__(
+        self, store, *, create_error=None, delete_error=None, exists_after_delete=False,
+        unfinished_listings=0, interrupt_on_listing=None,
+    ):
         self.store = store
         self.create_error = create_error
         self.delete_error = delete_error
         self.exists_after_delete = exists_after_delete
+        self.unfinished_listings = unfinished_listings
+        self.interrupt_on_listing = interrupt_on_listing
+        self.listings = 0
         self.created = []
         self.deleted = []
+        self.deletes_while_creating = []
         self.pending_at_create = None
+
+    def unfinished_create_operation(self, name):
+        self.listings += 1
+        if self.listings == self.interrupt_on_listing:
+            raise KeyboardInterrupt()
+        if self.unfinished_listings > 0:
+            self.unfinished_listings -= 1
+            return "operations/op-running"
+        return None
 
     def list_runtime_specs(self, read_timeout=30.0):
         return CPU_SPECS
@@ -80,11 +102,16 @@ class FakeApi:
         return {"name": f"runtimes/{runtime_id}", "connectionInfo": {"url": PROXY_URL, "token": "FAKE-API-TOKEN"}}
 
     def delete_runtime(self, name):
+        if self.unfinished_listings > 0:
+            self.deletes_while_creating.append(name)
+            return
         self.deleted.append(name)
         if self.delete_error is not None:
             raise self.delete_error
 
     def runtime_exists(self, name):
+        if self.unfinished_listings > 0:
+            return False
         return self.exists_after_delete
 
 
@@ -279,21 +306,86 @@ def test_an_ineligible_accelerator_is_rejected_before_any_runtime_is_created(sto
     assert store.list_pending_api_runtimes() == {}
 
 
-def test_an_interrupted_api_allocation_deletes_the_runtime_and_removes_the_pending_record(store, mock_common_state):
+def _allocate_with(api):
     from colab_cli.client import Accelerator, Variant
     from colab_cli.colab_api import ApiAllocator
     from colab_cli.commands.allocation import allocate_vm
 
+    return allocate_vm(
+        command="new", name="s", variant=Variant.DEFAULT, accelerator=Accelerator.NONE, shape=None,
+        assign_timeout=30.0, api_allocator=ApiAllocator(api), failure_reason="new_failed",
+    )
+
+
+def test_an_interrupted_api_allocation_whose_create_finished_deletes_the_runtime_and_removes_the_pending_record(
+    store, mock_common_state
+):
     api = FakeApi(store, create_error=KeyboardInterrupt())
 
     with pytest.raises(KeyboardInterrupt):
-        allocate_vm(
-            command="new", name="s", variant=Variant.DEFAULT, accelerator=Accelerator.NONE, shape=None,
-            assign_timeout=30.0, api_allocator=ApiAllocator(api), failure_reason="new_failed",
-        )
+        _allocate_with(api)
 
     assert api.deleted == [f"runtimes/{api.created[0]}"]
     assert store.list_pending_api_runtimes() == {}
+
+
+def test_an_interrupted_api_allocation_waits_for_an_unfinished_create_before_it_deletes_the_runtime(
+    store, mock_common_state, capsys
+):
+    api = FakeApi(store, create_error=KeyboardInterrupt(), unfinished_listings=3)
+
+    with pytest.raises(KeyboardInterrupt):
+        _allocate_with(api)
+
+    runtime = f"runtimes/{api.created[0]}"
+    assert api.deletes_while_creating == []
+    assert api.deleted == [runtime]
+    assert store.list_pending_api_runtimes() == {}
+    err = capsys.readouterr().err
+    assert "operations/op-running" in err and "stop -s s" in err
+
+
+def test_an_interrupted_api_allocation_whose_create_does_not_finish_in_time_keeps_the_pending_record(
+    store, mock_common_state, monkeypatch, capsys
+):
+    monkeypatch.setattr("colab_cli.colab_api.CLEANUP_CREATE_WAIT_SECONDS", 0.05)
+    api = FakeApi(store, create_error=KeyboardInterrupt(), unfinished_listings=10**9)
+
+    with pytest.raises(KeyboardInterrupt):
+        _allocate_with(api)
+
+    runtime = f"runtimes/{api.created[0]}"
+    assert api.deleted == [] and api.deletes_while_creating == []
+    assert store.get_pending_api_runtime("s").api_runtime == runtime
+    assert f"{runtime} may still exist" in capsys.readouterr().err
+
+
+def test_a_second_interrupt_during_the_cleanup_wait_keeps_the_pending_record(store, mock_common_state):
+    api = FakeApi(store, create_error=KeyboardInterrupt(), unfinished_listings=10**9, interrupt_on_listing=2)
+
+    with pytest.raises(KeyboardInterrupt):
+        _allocate_with(api)
+
+    assert api.deleted == [] and api.deletes_while_creating == []
+    assert store.get_pending_api_runtime("s").api_runtime == f"runtimes/{api.created[0]}"
+
+
+def test_stop_deletes_nothing_while_the_create_of_a_pending_runtime_is_unfinished(
+    store, mock_common_state, monkeypatch
+):
+    store.add_pending_api_runtime("s", _pending())
+    api = FakeApi(store, unfinished_listings=10**9)
+    _use_api(monkeypatch, api)
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, ["stop", "-s", "s"])
+
+    assert result.exit_code == 1
+    envelope = _envelope(result)
+    assert envelope["reason"] == "api_runtime_create_in_progress"
+    assert "operations/op-running" in envelope["message"] and "stop -s s" in envelope["message"]
+    assert api.deleted == [] and api.deletes_while_creating == []
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-old"
 
 
 # -- stop and sessions -----------------------------------------------------

@@ -839,10 +839,18 @@ def _delete_pending_api_runtime(name: str, pending: SessionState) -> None:
             f"{error} The pending record of {pending.api_runtime} was kept.",
         )
     problem = delete_runtime_confirmed(api, pending.api_runtime)
+    if problem is not None and problem.create_operation is not None:
+        # The creating process has exited (it would hold the API allocation
+        # lock otherwise), but Colab is still creating the runtime.
+        fail(
+            "api_runtime_create_in_progress",
+            f"{problem.message}. The pending record was kept; retry "
+            f"`stop -s {name}` after the create finishes.",
+        )
     if problem is not None:
         fail(
             "api_runtime_delete_failed",
-            f"{problem}. The runtime may still be billing; the pending record "
+            f"{problem.message}. The runtime may still be billing; the pending record "
             f"was kept so you can retry with `stop -s {name}`.",
         )
     removal = state.store.remove_pending_api_runtime(name, pending.api_runtime)
