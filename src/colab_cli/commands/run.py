@@ -69,7 +69,12 @@ from colab_cli.commands.session import (
 from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 from colab_cli.state import SessionState
 from colab_cli.colab_api import Allocator
-from colab_cli.commands.allocation import allocate_vm, api_allocator_for
+from colab_cli.commands.allocation import (
+    allocate_vm,
+    api_allocator_for,
+    exit_if_reserved_session_name,
+    release_after_failed_preflight,
+)
 from colab_cli.commands.options import (
     AllocatorOption,
     AssignTimeoutOption,
@@ -373,6 +378,7 @@ def run_command(
             )
 
     name = session or f"run-{uuid.uuid4().hex[:6]}"
+    exit_if_reserved_session_name("run", name)
     variant, accelerator, shape = resolve_runtime_options(
         gpu, tpu, high_mem=high_mem
     )
@@ -437,10 +443,7 @@ def run_command(
                     err=True,
                 )
                 typer.echo(_scope_remediation_message(state.auth_provider), err=True)
-                try:
-                    state.client.unassign(endpoint)
-                except Exception:
-                    pass
+                release_after_failed_preflight(name, vm)
                 raise typer.Exit(code=1)
             # Other failures: don't block — the daemon will retry.
             _record_keep_alive_failure(s)

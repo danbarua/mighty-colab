@@ -14,6 +14,7 @@
 
 import contextlib
 import json
+import logging
 import os
 from datetime import datetime
 from typing import Dict, Optional, Tuple, Iterator, IO
@@ -68,26 +69,59 @@ class SessionState(BaseModel):
         return bool(self.api_runtime) and not self.endpoint
 
 
+_logger = logging.getLogger(__name__)
+
 # sessions.json key prefix of a pending API runtime record. The record is a
 # SessionState with `api_runtime` set and empty `token`, `url` and `endpoint`,
 # so a CLI version without this field still loads the file. A separate key
 # keeps a pending `new -s foo` from replacing the record of a live `foo`.
+# A record is pending only when its key has this prefix and its contents are
+# pending (`SessionState.is_pending_api_runtime`); a record with an endpoint
+# under such a key is a session whose name has the prefix. `new`, `run` and
+# `adopt` refuse session names with the prefix (`is_reserved_session_name`).
 PENDING_API_RUNTIME_PREFIX = "pending-api-runtime:"
 
 
-class PendingApiRuntimeExists(Exception):
-    """Session `name` already has a pending API runtime record, whose
-    runtime `api_runtime` may still exist. The record is not replaced, so
-    the runtime it names stays deletable with `stop -s <name>`."""
+def is_reserved_session_name(name: str) -> bool:
+    """Whether `name` would share a sessions.json key with a pending API
+    runtime record."""
+    return name.startswith(PENDING_API_RUNTIME_PREFIX)
 
-    def __init__(self, name: str, api_runtime: Optional[str]):
+
+def _pending_key(name: str) -> str:
+    return PENDING_API_RUNTIME_PREFIX + name
+
+
+def _is_pending_entry(key: str, record: SessionState) -> bool:
+    return key.startswith(PENDING_API_RUNTIME_PREFIX) and record.is_pending_api_runtime
+
+
+class PendingApiRuntimeExists(Exception):
+    """The sessions.json key of session `name`'s pending API runtime record
+    is taken, so no runtime is created for `name`.
+
+    When the key holds a pending record, `api_runtime` is its runtime, which
+    may still exist; the record is not replaced, so `stop -s <name>` can
+    still delete that runtime. When the key holds a session whose name has
+    the reserved prefix, `api_runtime` is None.
+    """
+
+    def __init__(self, name: str, existing: SessionState):
         self.name = name
-        self.api_runtime = api_runtime
-        super().__init__(
-            f"session '{name}' already has a pending API runtime record for "
-            f"{api_runtime}, which may still exist and be billing; "
-            f"`stop -s {name}` deletes it"
-        )
+        self.api_runtime = existing.api_runtime if existing.is_pending_api_runtime else None
+        if self.api_runtime is not None:
+            message = (
+                f"session '{name}' already has a pending API runtime record for "
+                f"{self.api_runtime}, which may still exist and be billing; "
+                f"`stop -s {name}` deletes it"
+            )
+        else:
+            message = (
+                f"the sessions.json key {_pending_key(name)!r} of session '{name}' "
+                f"is used by the session '{existing.name}'; stop that session "
+                f"or choose another name"
+            )
+        super().__init__(message)
 
 
 class Settings(BaseModel):
@@ -199,9 +233,26 @@ class StateStore(_LockedFileStore):
         self._write_data(f, content)
 
     def add(self, state: SessionState):
+        """Write the session record `state`.
+
+        When the session has an endpoint and an `api_runtime`, and `state.name`
+        has a pending API runtime record for the same runtime, the same write
+        removes that pending record: the session record now tracks the
+        runtime. A pending record for a different runtime is kept.
+        """
         with self._lock_exclusive() as f:
             sessions = self._load_raw(f)
             sessions[state.name] = state
+            key = _pending_key(state.name)
+            pending = sessions.get(key)
+            if (
+                state.endpoint
+                and state.api_runtime
+                and pending is not None
+                and _is_pending_entry(key, pending)
+                and pending.api_runtime == state.api_runtime
+            ):
+                del sessions[key]
             self._save_raw(f, sessions)
 
     def get(self, name: str) -> Optional[SessionState]:
@@ -212,7 +263,7 @@ class StateStore(_LockedFileStore):
                 return None
             sessions = self._load_raw(f)
             found = sessions.get(name)
-            if found is None or found.is_pending_api_runtime:
+            if found is None or _is_pending_entry(name, found):
                 return None
             return found
 
@@ -228,23 +279,19 @@ class StateStore(_LockedFileStore):
         with self._lock_shared() as f:
             if f is None:
                 return {}
-            return {
-                k: v
-                for k, v in self._load_raw(f).items()
-                if not k.startswith(PENDING_API_RUNTIME_PREFIX) and not v.is_pending_api_runtime
-            }
+            return {k: v for k, v in self._load_raw(f).items() if not _is_pending_entry(k, v)}
 
     def add_pending_api_runtime(self, name: str, record: SessionState) -> None:
         """Record an API runtime for session `name` before its create request.
-        Raises PendingApiRuntimeExists when `name` already has a pending
-        record."""
+        Raises PendingApiRuntimeExists when the record's key is taken, by a
+        pending record or by a session whose name has the reserved prefix."""
         if not record.is_pending_api_runtime:
             raise ValueError("a pending API runtime record needs api_runtime and no endpoint")
-        key = PENDING_API_RUNTIME_PREFIX + name
+        key = _pending_key(name)
         with self._lock_exclusive() as f:
             sessions = self._load_raw(f)
             if key in sessions:
-                raise PendingApiRuntimeExists(name, sessions[key].api_runtime)
+                raise PendingApiRuntimeExists(name, sessions[key])
             sessions[key] = record
             self._save_raw(f, sessions)
 
@@ -252,10 +299,35 @@ class StateStore(_LockedFileStore):
         with self._lock_shared() as f:
             if f is None:
                 return None
-            return self._load_raw(f).get(PENDING_API_RUNTIME_PREFIX + name)
+            key = _pending_key(name)
+            found = self._load_raw(f).get(key)
+            if found is None or not _is_pending_entry(key, found):
+                return None
+            return found
 
-    def remove_pending_api_runtime(self, name: str) -> None:
-        self.remove(PENDING_API_RUNTIME_PREFIX + name)
+    def remove_pending_api_runtime(self, name: str, api_runtime: str) -> bool:
+        """Remove session `name`'s pending API runtime record if it still
+        names `api_runtime`. Returns whether the record was removed.
+
+        A record that names another runtime was written after the caller read
+        it, for example by a later `new -s <name> --allocator api`, and is
+        kept, with a WARNING.
+        """
+        key = _pending_key(name)
+        with self._lock_exclusive() as f:
+            sessions = self._load_raw(f)
+            found = sessions.get(key)
+            if found is None or not _is_pending_entry(key, found):
+                return False
+            if found.api_runtime != api_runtime:
+                _logger.warning(
+                    "kept the pending API runtime record of session %r: it names %s, not %s",
+                    name, found.api_runtime, api_runtime,
+                )
+                return False
+            del sessions[key]
+            self._save_raw(f, sessions)
+            return True
 
     def list_pending_api_runtimes(self) -> Dict[str, SessionState]:
         """Pending API runtime records by session name."""
@@ -265,5 +337,5 @@ class StateStore(_LockedFileStore):
             return {
                 k[len(PENDING_API_RUNTIME_PREFIX):]: v
                 for k, v in self._load_raw(f).items()
-                if k.startswith(PENDING_API_RUNTIME_PREFIX)
+                if _is_pending_entry(k, v)
             }

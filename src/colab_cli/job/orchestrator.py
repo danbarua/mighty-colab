@@ -498,6 +498,10 @@ class Orchestrator:
                 variant=res.variant.name,
                 accelerator=granted,
                 machine_shape=_machine_shape_name(res),
+                # The runtime's name when the Colab API created it, so later
+                # commands on this session use runtime.kernel_connect_timeout's
+                # 60 s wait. None for a tunnel allocation.
+                api_runtime=self.env.api_runtime if self.allocator is not None else None,
             )
             # Endpoint must be durable before keep-alive or any later
             # fallible step: a crash here is recoverable from envelope.json.

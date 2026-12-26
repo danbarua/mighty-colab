@@ -536,3 +536,231 @@ def test_every_colab_runtime_construction_passes_a_connect_timeout():
 
     assert seen >= 10
     assert missing == []
+
+
+# -- review fixes: promotion, compare-and-remove, reserved names ------------
+
+
+def _api_session(name="s", runtime="runtimes/mc-old", endpoint="m-s-api") -> SessionState:
+    return SessionState(name=name, token="t", url=PROXY_URL, endpoint=endpoint, api_runtime=runtime)
+
+
+def test_adding_the_session_of_a_pending_runtime_removes_the_pending_record_in_the_same_write(tmp_path):
+    store = StateStore(str(tmp_path / "sessions.json"))
+    store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-a"))
+
+    store.add(_api_session(runtime="runtimes/mc-a"))
+
+    raw = json.loads((tmp_path / "sessions.json").read_text())
+    assert list(raw) == ["s"]
+    assert store.get("s").api_runtime == "runtimes/mc-a"
+
+
+def test_adding_a_session_keeps_a_pending_record_for_another_runtime(tmp_path):
+    store = StateStore(str(tmp_path / "sessions.json"))
+    store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-b"))
+
+    store.add(_api_session(runtime="runtimes/mc-a"))
+    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s-tunnel"))
+
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-b"
+
+
+def test_removing_a_pending_record_that_now_names_another_runtime_keeps_it_with_a_warning(tmp_path, caplog):
+    store = StateStore(str(tmp_path / "sessions.json"))
+    store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-b"))
+
+    with caplog.at_level("WARNING", logger="colab_cli.state"):
+        removed = store.remove_pending_api_runtime("s", "runtimes/mc-a")
+
+    assert removed is False
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-b"
+    assert "runtimes/mc-b" in caplog.text and "runtimes/mc-a" in caplog.text
+
+
+def test_a_session_whose_name_has_the_pending_prefix_is_a_session_not_a_pending_record(tmp_path):
+    from colab_cli.state import PendingApiRuntimeExists
+
+    store = StateStore(str(tmp_path / "sessions.json"))
+    legacy = SessionState(name=PENDING_API_RUNTIME_PREFIX + "s", token="t", url="u", endpoint="m-s-live")
+    store.add(legacy)
+
+    assert store.list() == {legacy.name: legacy}
+    assert store.get(legacy.name) == legacy
+    assert store.get_pending_api_runtime("s") is None
+    assert store.list_pending_api_runtimes() == {}
+    with pytest.raises(PendingApiRuntimeExists) as raised:
+        store.add_pending_api_runtime("s", _pending())
+    assert raised.value.api_runtime is None
+    assert store.get(legacy.name) == legacy
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["new", "-s", PENDING_API_RUNTIME_PREFIX + "x"],
+        ["new", "-s", PENDING_API_RUNTIME_PREFIX + "x", "--allocator", "api"],
+        ["run", "-s", PENDING_API_RUNTIME_PREFIX + "x", "--allocator", "api", "SCRIPT"],
+        ["adopt", "m-s-orphan", "--name", PENDING_API_RUNTIME_PREFIX + "x"],
+    ],
+)
+def test_a_session_name_with_the_pending_prefix_is_refused_before_anything_is_allocated(
+    argv, store, mock_common_state, monkeypatch, tmp_path
+):
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    script = tmp_path / "x.py"
+    script.write_text("print(1)")
+    argv = [str(script) if a == "SCRIPT" else a for a in argv]
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1
+    assert _envelope(result)["reason"] == "invalid_session_name"
+    mock_common_state.client.assign.assert_not_called()
+    mock_common_state.client.list_assignments.assert_not_called()
+    assert api.created == []
+    assert (store.list(), store.list_pending_api_runtimes()) == ({}, {})
+
+
+def _scope_error():
+    from colab_cli.client import ColabRequestError
+
+    response = MagicMock()
+    response.status_code = 403
+    response.reason = "Forbidden"
+    return ColabRequestError("forbidden", request=MagicMock(), response=response, response_body="...SCOPE_NOT_PERMITTED...")
+
+
+def _invoke_api_allocation(command, tmp_path):
+    if command == "new":
+        return runner.invoke(app, ["new", "-s", "s", "--allocator", "api"])
+    script = tmp_path / "x.py"
+    script.write_text("print(1)")
+    return runner.invoke(app, ["run", "-s", "s", "--allocator", "api", str(script)])
+
+
+@pytest.fixture
+def no_daemon(mocker):
+    mocker.patch("colab_cli.commands.session.spawn_keep_alive", return_value=4242)
+    mocker.patch("colab_cli.commands.run.spawn_keep_alive", return_value=4242)
+    runtime_class = mocker.patch("colab_cli.commands.run.ColabRuntime")
+    runtime_class.return_value.execute_code.return_value = []
+
+
+@pytest.mark.parametrize("command", ["new", "run"])
+def test_an_interrupt_during_the_keep_alive_preflight_keeps_the_pending_record(
+    command, store, mock_common_state, monkeypatch, no_daemon, tmp_path
+):
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    seen = {}
+
+    def ping(endpoint):
+        seen["pending"] = store.get_pending_api_runtime("s")
+        raise KeyboardInterrupt()
+
+    mock_common_state.client.keep_alive_assignment.side_effect = ping
+
+    _invoke_api_allocation(command, tmp_path)
+
+    runtime = f"runtimes/{api.created[0]}"
+    assert seen["pending"].api_runtime == runtime
+    assert store.get_pending_api_runtime("s").api_runtime == runtime
+    assert store.get("s") is None
+
+
+@pytest.mark.parametrize("command", ["new", "run"])
+def test_a_scope_error_whose_unassign_fails_keeps_the_pending_record(
+    command, store, mock_common_state, monkeypatch, no_daemon, tmp_path
+):
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    mock_common_state.client.keep_alive_assignment.side_effect = _scope_error()
+    mock_common_state.client.unassign.side_effect = ConnectionError("unassign failed")
+
+    result = _invoke_api_allocation(command, tmp_path)
+
+    assert result.exit_code == 1
+    assert store.get_pending_api_runtime("s").api_runtime == f"runtimes/{api.created[0]}"
+    assert "stop -s s" in result.output and "ConnectionError" in result.output
+
+
+@pytest.mark.parametrize("command", ["new", "run"])
+def test_a_scope_error_whose_unassign_succeeds_removes_the_pending_record(
+    command, store, mock_common_state, monkeypatch, no_daemon, tmp_path
+):
+    _use_api(monkeypatch, FakeApi(store))
+    mock_common_state.client.keep_alive_assignment.side_effect = _scope_error()
+
+    result = _invoke_api_allocation(command, tmp_path)
+
+    assert result.exit_code == 1
+    mock_common_state.client.unassign.assert_called_once_with("m-s-api")
+    assert store.list_pending_api_runtimes() == {}
+    assert store.get("s") is None
+
+
+def test_new_with_keep_alive_keeps_the_pending_record_until_it_writes_the_session(
+    store, mock_common_state, monkeypatch, no_daemon
+):
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    seen = {}
+    mock_common_state.client.keep_alive_assignment.side_effect = lambda endpoint: seen.setdefault(
+        "pending", store.get_pending_api_runtime("s")
+    )
+
+    result = runner.invoke(app, ["new", "-s", "s", "--allocator", "api"])
+
+    assert result.exit_code == 0, result.output
+    runtime = f"runtimes/{api.created[0]}"
+    assert seen["pending"].api_runtime == runtime
+    assert store.list_pending_api_runtimes() == {}
+    assert (store.get("s").api_runtime, store.get("s").keep_alive_pid) == (runtime, 4242)
+
+
+def test_stop_keeps_a_pending_record_that_a_new_allocation_wrote_during_the_delete(
+    store, mock_common_state, monkeypatch
+):
+    store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-a"))
+    api = FakeApi(store)
+
+    def delete_and_replace(name):
+        # Another `stop` removes runtime A's record, and a new allocation
+        # records runtime B, while this `stop` is deleting A.
+        api.deleted.append(name)
+        store.remove_pending_api_runtime("s", "runtimes/mc-a")
+        store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-b"))
+
+    api.delete_runtime = delete_and_replace
+    _use_api(monkeypatch, api)
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, ["stop", "-s", "s"])
+
+    assert result.exit_code == 0, result.output
+    assert _envelope(result)["reason"] == "api_runtime_deleted"
+    assert api.deleted == ["runtimes/mc-a"]
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-b"
+    assert "now names another runtime" in result.output
+
+
+def test_a_failed_allocation_keeps_a_pending_record_that_another_runtime_replaced(store, mock_common_state, monkeypatch):
+    api = FakeApi(store, create_error=ColabApiError("create failed", status="INTERNAL"))
+
+    def delete_and_replace(name):
+        # A concurrent `stop -s s` deleted this runtime and removed its
+        # record, and a new allocation recorded runtime B.
+        api.deleted.append(name)
+        store.remove_pending_api_runtime("s", name)
+        store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-b"))
+
+    api.delete_runtime = delete_and_replace
+    _use_api(monkeypatch, api)
+
+    result = runner.invoke(app, ["new", "-s", "s", "--allocator", "api"])
+
+    assert result.exit_code == 1
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-b"

@@ -141,20 +141,29 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   everything after provision is keyed on the tunnel `endpoint` as for a
   tunnel allocation. `envelope.api_runtime` is recorded before the create
   request so a runtime with no recorded endpoint can still be deleted.
-- `new --allocator api` and `run --allocator api` allocate through the same
-  `ApiAllocator` (`commands/allocation.py`). Before the create request, the
-  runtime name is written to sessions.json as a pending API runtime record: a
-  `SessionState` with `api_runtime` set and an empty token, URL and endpoint.
-  The record is removed when the allocation succeeds, or when a failed
-  allocation's runtime is confirmed deleted. `stop -s <name>` deletes the
-  runtime of a record that remains, and `sessions` lists such records. The
-  session record of an API allocation stores `api_runtime`. Every
-  `ColabRuntime` takes `connect_timeout=runtime.kernel_connect_timeout(s)`,
-  which is 60 s for such a session and the client's 10 s default otherwise.
   Upstream removed its keep-alive pings on 2026-09-25
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,
   2026-10-06); GPU VMs have not been tested.
+- `new --allocator api` and `run --allocator api` allocate through the same
+  `ApiAllocator` (`commands/allocation.py`). Before the create request, the
+  runtime name is written to sessions.json as a pending API runtime record: a
+  `SessionState` with `api_runtime` set and an empty token, URL and endpoint,
+  under the key `pending-api-runtime:<session name>`.
+  - `StateStore.add` removes the pending record in the same write as the
+    session record for the same runtime. Until then, through the keep-alive
+    pre-flight, the pending record is the only local record of the runtime.
+  - A failed allocation removes the record when its runtime is confirmed
+    deleted. `remove_pending_api_runtime` takes the expected runtime and
+    keeps a record that names another one.
+  - A record is pending only when its key has the prefix and it has no
+    endpoint. `new`, `run` and `adopt` refuse session names with the prefix.
+  - `stop -s <name>` deletes the runtime of a record that remains, and
+    `sessions` lists such records.
+- The session record of an API allocation (`new`, `run` or `job apply`)
+  stores `api_runtime`. Every `ColabRuntime` takes
+  `connect_timeout=runtime.kernel_connect_timeout(s)`, which is 60 s for such
+  a session and the client's 10 s default otherwise.
 - Do not use the `colab.pa.googleapis.com` `RuntimeService/KeepAliveAssignment`
   RPC. It requires the caller to be a `serviceusage` consumer of Colab's
   internal project `1014160490159`, which ordinary accounts are not, so it

@@ -33,7 +33,12 @@ from colab_cli.client import (
     shape_display_label,
 )
 from colab_cli.colab_api import Allocator
-from colab_cli.commands.allocation import allocate_vm, api_allocator_for
+from colab_cli.commands.allocation import (
+    allocate_vm,
+    api_allocator_for,
+    exit_if_reserved_session_name,
+    release_after_failed_preflight,
+)
 from colab_cli.commands.options import (
     AllocatorOption,
     AssignTimeoutOption,
@@ -290,6 +295,7 @@ def new(
     from colab_cli.envelopes import NewSessionEnvelope
 
     name = session or uuid.uuid4().hex[:6]
+    exit_if_reserved_session_name("new", name)
     variant, accelerator, shape = resolve_runtime_options(gpu, tpu, high_mem=high_mem)
 
     if high_mem and accelerator in HIGH_MEM_ONLY_ACCELERATORS:
@@ -356,10 +362,7 @@ def new(
                 )
                 typer.echo(_scope_remediation_message(state.auth_provider), err=True)
                 # Don't leak the assignment we just created.
-                try:
-                    state.client.unassign(endpoint)
-                except Exception:
-                    pass
+                release_after_failed_preflight(name, vm)
                 raise typer.Exit(code=1)
             # Other failures: don't block session creation — the daemon will
             # retry and log via the existing keep_alive_error event path.
@@ -790,11 +793,19 @@ def _delete_pending_api_runtime(name: str, pending: SessionState) -> None:
             f"{problem}. The runtime may still be billing; the pending record "
             f"was kept so you can retry with `stop -s {name}`.",
         )
-    state.store.remove_pending_api_runtime(name)
+    removed = state.store.remove_pending_api_runtime(name, pending.api_runtime)
     state.history.log_event(
-        name, "api_runtime_deleted", {"api_runtime": pending.api_runtime, "reason": "user_requested"}
+        name,
+        "api_runtime_deleted",
+        {"api_runtime": pending.api_runtime, "reason": "user_requested", "record_removed": removed},
     )
     typer.echo(f"[colab] Deleted {pending.api_runtime}.")
+    if not removed:
+        typer.echo(
+            f"[colab] The pending record of session '{name}' now names another "
+            f"runtime and was kept; `sessions` lists it.",
+            err=True,
+        )
 
 
 def spawn_keep_alive(

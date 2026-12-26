@@ -14,11 +14,17 @@
 """VM allocation for `new` and `run`, through the tunnel or the Colab API.
 
 With `--allocator api`, the runtime name is written to sessions.json as a
-pending API runtime record before the create request. The record is removed
-when the allocation succeeds or when the runtime is confirmed deleted after a
-failure. A record that remains names a runtime that may still exist; `stop -s
-<name>` deletes it and `sessions` lists it. While it remains, another
-`--allocator api` allocation for the same session name exits 1 with reason
+pending API runtime record before the create request. The record is removed:
+
+- when the caller writes the session record (`StateStore.add` removes a
+  pending record for the same runtime in the same write);
+- when the allocation fails and the runtime is confirmed deleted;
+- when the keep-alive pre-flight fails with a missing OAuth scope and the
+  VM is unassigned (`release_after_failed_preflight`).
+
+A record that remains names a runtime that may still exist; `stop -s <name>`
+deletes it and `sessions` lists it. While it remains, another `--allocator
+api` allocation for the same session name exits 1 with reason
 `pending_api_runtime_exists` and creates nothing.
 """
 
@@ -44,7 +50,12 @@ from colab_cli.colab_api import (
     RuntimeSpecIneligible,
     api_client_for,
 )
-from colab_cli.state import PendingApiRuntimeExists, SessionState
+from colab_cli.state import (
+    PENDING_API_RUNTIME_PREFIX,
+    PendingApiRuntimeExists,
+    SessionState,
+    is_reserved_session_name,
+)
 from colab_cli.utils import get_status_code
 
 
@@ -56,6 +67,26 @@ class AllocatedVM:
     machine_shape: str
     # The Colab API runtime name; None for a tunnel allocation.
     api_runtime: Optional[str] = None
+
+
+def exit_if_reserved_session_name(command: str, name: str) -> None:
+    """Exit 1 with reason `invalid_session_name` when `name` starts with the
+    prefix of pending API runtime records' sessions.json keys. Called before
+    anything is allocated or written."""
+    from colab_cli.common import build_envelope, emit_json, state
+
+    if not is_reserved_session_name(name):
+        return
+    message = (
+        f"session names starting with {PENDING_API_RUNTIME_PREFIX!r} are reserved "
+        f"for pending API runtime records in sessions.json: {name!r}"
+    )
+    if state.json_output:
+        emit_json(
+            build_envelope("error", command, exit_code=1, reason="invalid_session_name", message=message)
+        )
+    typer.echo(f"[colab] {message}", err=True)
+    raise typer.Exit(1)
 
 
 def api_allocator_for(command: str, allocator: Allocator) -> Optional[ApiAllocator]:
@@ -219,7 +250,7 @@ def _allocate_through_api(
         deleted = getattr(e, "api_runtime_deleted", None)
         if requested:
             if deleted is True:
-                state.store.remove_pending_api_runtime(name)
+                state.store.remove_pending_api_runtime(name, requested[0])
             else:
                 typer.echo(
                     f"[colab] {requested[0]} may still exist and be billing. "
@@ -273,9 +304,9 @@ def _allocate_through_api(
             )
         raise
 
-    # The listed assignment now carries the endpoint; the caller writes the
-    # session record next, as for a tunnel allocation.
-    state.store.remove_pending_api_runtime(name)
+    # The pending record stays until the caller writes the session record,
+    # which removes it (StateStore.add): until then, it is the only local
+    # record of the runtime.
     return AllocatedVM(
         token=listed.runtime_proxy_info.token,
         url=listed.runtime_proxy_info.url,
@@ -284,6 +315,39 @@ def _allocate_through_api(
         machine_shape=listed.machine_shape.name,
         api_runtime=requested[0],
     )
+
+
+def release_after_failed_preflight(name: str, vm: AllocatedVM) -> None:
+    """Unassign the VM of session `name` after its keep-alive pre-flight
+    failed with a missing OAuth scope, before any session record was written.
+
+    For an API allocation, the pending API runtime record is removed only
+    when the unassign succeeded; otherwise it is kept, so `stop -s <name>`
+    can delete the runtime. An unassign failure is reported on stderr.
+    """
+    from colab_cli.common import state
+
+    try:
+        state.client.unassign(vm.endpoint)
+    except Exception as error:  # noqa: BLE001 - reported below; the caller exits 1
+        detail = f"{type(error).__name__}: {error}"
+        if vm.api_runtime is not None:
+            typer.echo(
+                f"[colab] Unassigning {vm.endpoint} failed ({detail}). {vm.api_runtime} "
+                f"may still exist and be billing. `stop -s {name}` deletes it; "
+                f"`sessions` lists it.",
+                err=True,
+            )
+        else:
+            typer.echo(
+                f"[colab] Unassigning {vm.endpoint} failed ({detail}). The VM may "
+                f"still be billing. `sessions` lists it as an assignment with no "
+                f"local session; `adopt {vm.endpoint}` tracks it.",
+                err=True,
+            )
+        return
+    if vm.api_runtime is not None:
+        state.store.remove_pending_api_runtime(name, vm.api_runtime)
 
 
 def _reject_accelerator(command, accelerator, *, http_status, detail) -> None:

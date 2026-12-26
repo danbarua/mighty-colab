@@ -91,24 +91,29 @@ The CLI maps user flags to these backend parameters:
 | `tunnel` (default) | `POST /tun/m/assign`, as described above |
 | `api` | `POST /v1beta/runtimes` on colaboratory.googleapis.com, the Colab API's create_runtime |
 
+`new`, `run` and `adopt` refuse a session name that starts with `pending-api-runtime:`, with either allocator. The command exits 1 with reason `invalid_session_name` before any request, because such a name would share its `sessions.json` key with a pending record (step 3 below).
+
 With `api`, `new` and `run` do the following:
 
 1. They resolve the quota project from `GOOGLE_CLOUD_QUOTA_PROJECT` or `"quota_project"` in `settings.json`. Without one, the command exits 1 with reason `quota_project_missing` before any request.
 2. They look up the runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for exits 1 with reason `accelerator_rejected`, and the envelope's `message` lists the eligible specs. Nothing is created.
 3. They write a pending API runtime record to `sessions.json`, then send the create request. The record is a `SessionState` with `api_runtime` set to the runtime name (`runtimes/mc-<id>`) and an empty token, URL and endpoint. It is stored under the key `pending-api-runtime:<session name>`, so a pending record for `new -s foo` does not replace an existing session `foo`. If the session name already has a pending record, the command exits 1 with reason `pending_api_runtime_exists` and creates nothing; the existing record is kept, so `stop -s <name>` can still delete its runtime.
-4. They find the runtime in the tunnel assignment listing by its proxy URL, remove the pending record, and write the session record. The session record stores `api_runtime`. From here the session behaves as a tunnel allocation: `exec`, keep-alive and `stop` use the tunnel endpoint.
+4. They find the runtime in the tunnel assignment listing by its proxy URL. The pending record stays through the keep-alive pre-flight ping, so an interrupt there leaves a record that `stop -s <name>` can use.
+5. They write the session record, which stores `api_runtime`. The same write removes the pending record (`StateStore.add` removes a pending record of the same session name only when it names the same runtime). From here the session behaves as a tunnel allocation: `exec`, keep-alive and `stop` use the tunnel endpoint.
+
+If the keep-alive pre-flight fails with a missing OAuth scope (reason `auth_scope_missing`), the VM is unassigned. The pending record is removed only when the unassign succeeds. Otherwise the record is kept and stderr names the runtime and `stop -s <name>`. A tunnel allocation in the same case reports a failed unassign on stderr and names `adopt <endpoint>`.
 
 If the create request or the listing lookup fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms that it is gone:
 
-- When the delete is confirmed, the pending record is removed. The command exits 1 with reason `new_failed` (`new`) or `assign_failed` (`run`); for a Colab API error, the envelope's `message` carries the google.rpc status and ErrorInfo reason.
+- When the delete is confirmed, the pending record is removed if it still names this runtime. A record that names another runtime, written by a later allocation of the same session name, is kept with a WARNING. The command exits 1 with reason `new_failed` (`new`) or `assign_failed` (`run`); for a Colab API error, the envelope's `message` carries the google.rpc status and ErrorInfo reason.
 - When the delete is not confirmed, the pending record is kept, and stderr names the runtime and `stop -s <name>`.
 - An interrupt (Ctrl-C) during the create also deletes the runtime, and removes the pending record when the delete is confirmed.
 
 The `assign_error` history event of a failed API allocation records `allocator`, `api_status`, `api_reason`, `api_runtime` and `api_runtime_deleted`, in addition to the tunnel fields.
 
-Every command that connects to the kernel of a session whose record has `api_runtime` set waits up to 60 s for the kernel websocket to open (`runtime.KERNEL_CONNECT_TIMEOUT`, chosen by `runtime.kernel_connect_timeout`). These commands are `run`, `exec`, `exec-async` (through its child `exec`), `repl`, `restart-kernel`, `install`, `reinstall`, `drivemount` and `sync`. Websockets on API-created VMs have taken 14.9 to 38.5 s to open (issue #102). A session allocated through the tunnel keeps the vendored client's 10 s wait, and so does a session attached with `adopt`, because its record has no `api_runtime`.
+Every command that connects to the kernel of a session whose record has `api_runtime` set waits up to 60 s for the kernel websocket to open (`runtime.KERNEL_CONNECT_TIMEOUT`, chosen by `runtime.kernel_connect_timeout`). These commands are `run`, `exec`, `exec-async` (through its child `exec`), `repl`, `restart-kernel`, `install`, `reinstall`, `drivemount` and `sync`. Websockets on API-created VMs have taken 14.9 to 38.5 s to open (issue #102). The session record of a job allocated with `job apply --allocator api` (`job-<id>`) also stores `api_runtime`. A session allocated through the tunnel keeps the vendored client's 10 s wait, and so does a session attached with `adopt`, because its record has no `api_runtime`.
 
-`StateStore.get` and `StateStore.list` do not return pending records, so `sync_sessions` never prunes them and session resolution never selects them. `stop` without `-s` therefore cannot find a pending record; pass the session name. A CLI version older than this change loads a pending record as a session with an empty endpoint: its `sync_sessions` can prune the record, and a write by that version drops `api_runtime` from every record.
+A record is a pending record only when its key starts with `pending-api-runtime:` and it has `api_runtime` and no endpoint. A record with an endpoint under such a key is a session whose name has the prefix, which a CLI version before this change could create. `StateStore.get` and `StateStore.list` do not return pending records, so `sync_sessions` never prunes them and session resolution never selects them. `stop` without `-s` therefore cannot find a pending record; pass the session name. A CLI version older than this change loads a pending record as a session with an empty endpoint: its `sync_sessions` can prune the record, and a write by that version drops `api_runtime` from every record.
 
 ### 2. Session Status (`colab status`)
 - **Source**: The local `SessionState.running` marker, after `sync_sessions()` reconciles whether the assignment still exists on the backend. The command does not query the VM or kernel for activity.
@@ -124,7 +129,7 @@ Every command that connects to the kernel of a session whose record has `api_run
     - `<endpoint>`: The unique session identifier returned during assignment (e.g., `tpu-v5e1-s-kkb-...`).
 - **Cleanup**: Remove the session from the local state file upon successful 204 response.
 - **Pending API runtime record**: when `sessions.json` holds a pending API runtime record for the session name (section 1a), `stop -s <name>` deletes that runtime with the Colab API and confirms with `runtimes.get` that it is gone. When a session record of the same name also exists, `stop` releases that session first, so a failed delete of the pending runtime does not keep the session's VM allocated. The outcomes of the delete:
-    - Confirmed: the record is removed and a `api_runtime_deleted` history event is logged. With no session record of that name, the command exits 0 with reason `api_runtime_deleted`.
+    - Confirmed: the record is removed if it still names the deleted runtime, and an `api_runtime_deleted` history event is logged with `record_removed`. A record that a later allocation replaced while the delete ran is kept, and stderr says so. With no session record of that name, the command exits 0 with reason `api_runtime_deleted`.
     - Not confirmed: the record is kept and the command exits 1 with reason `api_runtime_delete_failed`.
     - No quota project: the record is kept and the command exits 1 with reason `quota_project_missing`.
 
