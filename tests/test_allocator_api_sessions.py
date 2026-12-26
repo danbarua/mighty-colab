@@ -635,7 +635,7 @@ def test_every_colab_runtime_construction_passes_a_connect_timeout():
     assert missing == []
 
 
-# -- review fixes: promotion, compare-and-remove, reserved names ------------
+# -- promotion, compare-and-remove, reserved names --------------------------
 
 
 def _api_session(name="s", runtime="runtimes/mc-old", endpoint="m-s-api") -> SessionState:
