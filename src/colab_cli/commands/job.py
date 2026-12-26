@@ -761,8 +761,7 @@ def apply(
             expired,
         )
 
-    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
-    from colab_cli.runtime import ColabRuntime
+    from colab_cli.runtime import KERNEL_CONNECT_TIMEOUT, ColabRuntime
 
     try:
         claim = store.claim_apply(

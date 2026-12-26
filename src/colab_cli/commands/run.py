@@ -66,7 +66,7 @@ from colab_cli.commands.session import (
     resolve_runtime_options,
     spawn_keep_alive,
 )
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 from colab_cli.state import SessionState
 from colab_cli.colab_api import Allocator
 from colab_cli.commands.allocation import allocate_vm, api_allocator_for
@@ -493,9 +493,7 @@ def run_command(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
-        # Kernel websockets on API-created VMs have taken 14.9 to 38.5 s to
-        # open (issue #102), longer than the client's 10 s default.
-        connect_timeout=_api_kernel_connect_timeout() if api_allocator is not None else None,
+        connect_timeout=kernel_connect_timeout(s),
     )
 
     terminal_pruned: Optional[bool] = None
@@ -650,7 +648,9 @@ def _teardown(name: str, s: SessionState, *, reason: str) -> None:
             pass
 
     try:
-        rt = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
+        rt = ColabRuntime(
+            s.url, s.token, kernel_id=s.kernel_id, connect_timeout=kernel_connect_timeout(s)
+        )
         rt.stop(shutdown_kernel=True)
     except Exception:
         pass
@@ -690,10 +690,3 @@ def register(app: typer.Typer) -> None:
         },
     )(run_command)
 
-
-def _api_kernel_connect_timeout() -> float:
-    # Imported here: colab_cli.job.orchestrator is large and `run` without
-    # `--allocator api` does not need it.
-    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
-
-    return KERNEL_CONNECT_TIMEOUT

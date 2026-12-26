@@ -4290,7 +4290,7 @@ def test_apply_gives_job_runtimes_the_job_kernel_connect_timeout(tmp_path, monke
     from types import SimpleNamespace
 
     import colab_cli.runtime as runtime_module
-    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
+    from colab_cli.runtime import KERNEL_CONNECT_TIMEOUT
 
     created = []
     monkeypatch.setattr(

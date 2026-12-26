@@ -371,7 +371,7 @@ def test_sessions_json_omits_pending_api_runtimes_when_there_are_none(store, moc
 def test_run_gives_the_job_kernel_connect_timeout_only_to_api_created_runtimes(
     allocator, expected, store, mock_common_state, monkeypatch, mocker, tmp_path
 ):
-    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
+    from colab_cli.runtime import KERNEL_CONNECT_TIMEOUT
 
     runtime_class = mocker.patch("colab_cli.commands.run.ColabRuntime")
     runtime_class.return_value.execute_code.return_value = []
@@ -480,3 +480,59 @@ def test_stop_releases_a_live_session_and_deletes_its_pending_runtime(store, moc
     assert api.deleted == ["runtimes/mc-old"]
     assert store.get("s") is None
     assert store.list_pending_api_runtimes() == {}
+
+
+# -- the kernel websocket wait of an API-allocated session ------------------
+
+
+def test_kernel_connect_timeout_is_the_job_wait_only_for_a_session_with_an_api_runtime():
+    from colab_cli.runtime import KERNEL_CONNECT_TIMEOUT, kernel_connect_timeout
+
+    api = SessionState(name="s", token="t", url="u", endpoint="m-s-api", api_runtime="runtimes/mc-x")
+    tunnel = SessionState(name="s", token="t", url="u", endpoint="m-s-tun")
+
+    assert kernel_connect_timeout(api) == KERNEL_CONNECT_TIMEOUT == 60.0
+    assert kernel_connect_timeout(tunnel) is None
+
+
+@pytest.mark.parametrize("api_runtime, expected", [("runtimes/mc-x", 60.0), (None, None)])
+def test_exec_gives_the_runtime_of_an_api_allocated_session_the_job_kernel_connect_timeout(
+    api_runtime, expected, store, mocker
+):
+    store.add(SessionState(name="s", token="t", url=PROXY_URL, endpoint="m-s-api", api_runtime=api_runtime))
+    runtime_class = mocker.patch("colab_cli.commands.execution.ColabRuntime")
+    runtime_class.return_value.execute_code.return_value = []
+
+    result = runner.invoke(app, ["exec", "-s", "s"], input="print(1)")
+
+    assert result.exit_code == 0, result.output
+    assert runtime_class.call_args.kwargs["connect_timeout"] == expected
+
+
+def test_every_colab_runtime_construction_passes_a_connect_timeout():
+    """A ColabRuntime built without `connect_timeout` gets the client's 10 s
+    wait even on an API-allocated session's VM."""
+    import ast
+    import pathlib
+
+    import colab_cli.runtime
+
+    # The directory of the imported colab_cli modules. colab_cli is a
+    # namespace package, so it has no __file__ of its own.
+    root = pathlib.Path(colab_cli.runtime.__file__).parent
+    missing, seen = [], 0
+    for path in sorted(root.rglob("*.py")):
+        if "_vendor" in path.parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "ColabRuntime"
+            ):
+                seen += 1
+                if not any(k.arg == "connect_timeout" for k in node.keywords):
+                    missing.append(f"{path.relative_to(root)}:{node.lineno}")
+
+    assert seen >= 10
+    assert missing == []

@@ -1,6 +1,6 @@
 ---
 log:
-2026-12-26: `run` accepts `--allocator api`, which allocates the VM through the Colab API's create_runtime and records a pending API runtime record in sessions.json before the create request (issue #100; see `docs/01_session_management.md` section 1a). With `--allocator api`, `run` waits up to 60 s for the kernel websocket to open instead of 10 s (issue #102).
+2026-12-26: `run` accepts `--allocator api`, which allocates the VM through the Colab API's create_runtime and records a pending API runtime record in sessions.json before the create request (issue #100; see `docs/01_session_management.md` section 1a). With `--allocator api`, `run`, and every later command on a session kept with `--keep`, waits up to 60 s for the kernel websocket to open instead of 10 s (issue #102).
 
 2026-09-13: A proxy 401/404 during `run` preflight now uses guarded assignment reconciliation instead of unconditionally pruning local state. JSON reports `session_lost` only for confirmed absence and `session_access_failed` when the assignment remains or the server check is inconclusive. With `--keep`, the finalizer skips persistence after confirmed pruning and otherwise re-reads the refreshed `SessionState` before clearing `running`, preventing stale credentials from being restored. Default `run` still performs its documented one-shot teardown; retention assertions therefore exercise `run --keep`. The shared refresh path was live-verified through `exec` on a real CPU assignment; `run --keep` final-store behavior is covered with known-answer state tests.
 

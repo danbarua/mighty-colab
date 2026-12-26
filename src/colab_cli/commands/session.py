@@ -41,7 +41,7 @@ from colab_cli.commands.options import (
 )
 from colab_cli.utils import get_status_code
 from colab_cli.state import SessionState
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 
 
 # Three consecutive local ping failures are enough to make a daemon
@@ -440,6 +440,7 @@ def restart_kernel(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
 
     try:
@@ -705,7 +706,9 @@ def stop(
         kill_process(s.exec_pid)
 
     try:
-        runtime = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
+        runtime = ColabRuntime(
+            s.url, s.token, kernel_id=s.kernel_id, connect_timeout=kernel_connect_timeout(s)
+        )
         runtime.stop(shutdown_kernel=True)
     except Exception:
         pass

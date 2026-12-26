@@ -19,6 +19,22 @@ from typing import Any, Callable, Dict, List, Optional
 from colab_cli._vendor import jupyter_kernel_client
 import requests
 
+# Seconds the kernel client waits for the kernel websocket to open on a job's
+# VM, or on a session's VM allocated through the Colab API. The vendored
+# client's default, 10 s, is shorter than the 14.9 to 38.5 s that such VMs
+# have taken to open it (issue #102).
+KERNEL_CONNECT_TIMEOUT = 60.0
+
+
+def kernel_connect_timeout(session) -> Optional[float]:
+    """The `connect_timeout` for a ColabRuntime on `session`'s VM.
+
+    Returns KERNEL_CONNECT_TIMEOUT when the session was allocated through the
+    Colab API (`session.api_runtime` is set). Returns None otherwise, which
+    keeps the vendored client's 10 s wait.
+    """
+    return KERNEL_CONNECT_TIMEOUT if session.api_runtime else None
+
 
 class KernelWebSocketNotOpen(TimeoutError):
     """The kernel websocket did not open within the client's connect wait.

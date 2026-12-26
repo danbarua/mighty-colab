@@ -31,7 +31,7 @@ from typing_extensions import Annotated
 
 from colab_cli.contents import ContentsClient
 from colab_cli.utils import get_status_code, is_terminal_error
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 
 _OFFLINE_ORIGIN = "offline://mighty-colab/sync"
 
@@ -897,6 +897,7 @@ def sync(
             session_id=session_state.session_id,
             on_kernel_started=on_kernel_started,
             on_session_started=on_session_started,
+            connect_timeout=kernel_connect_timeout(session_state),
         )
         outputs = runtime.execute_code(
             _build_sync_extract_script(

@@ -148,7 +148,9 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   The record is removed when the allocation succeeds, or when a failed
   allocation's runtime is confirmed deleted. `stop -s <name>` deletes the
   runtime of a record that remains, and `sessions` lists such records. The
-  session record of an API allocation stores `api_runtime`.
+  session record of an API allocation stores `api_runtime`. Every
+  `ColabRuntime` takes `connect_timeout=runtime.kernel_connect_timeout(s)`,
+  which is 60 s for such a session and the client's 10 s default otherwise.
   Upstream removed its keep-alive pings on 2026-09-25
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,
