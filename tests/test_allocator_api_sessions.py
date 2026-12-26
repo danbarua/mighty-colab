@@ -764,3 +764,29 @@ def test_a_failed_allocation_keeps_a_pending_record_that_another_runtime_replace
 
     assert result.exit_code == 1
     assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-b"
+
+
+@pytest.mark.parametrize("command", ["new", "run"])
+def test_a_scope_error_whose_tunnel_unassign_fails_names_the_endpoint_and_adopt(
+    command, store, mock_common_state, no_daemon, tmp_path
+):
+    tunnel_assignment = MagicMock()
+    tunnel_assignment.__class__ = PostAssignmentResponse
+    tunnel_assignment.runtime_proxy_info.token = "FAKE-TUNNEL-TOKEN"
+    tunnel_assignment.runtime_proxy_info.url = PROXY_URL
+    tunnel_assignment.endpoint = "m-s-tunnel"
+    mock_common_state.client.assign.return_value = tunnel_assignment
+    mock_common_state.client.keep_alive_assignment.side_effect = _scope_error()
+    mock_common_state.client.unassign.side_effect = ConnectionError("unassign failed")
+    argv = ["new", "-s", "s"]
+    if command == "run":
+        script = tmp_path / "x.py"
+        script.write_text("print(1)")
+        argv = ["run", "-s", "s", str(script)]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 1
+    assert "Unassigning m-s-tunnel failed (ConnectionError: unassign failed)" in result.output
+    assert "adopt m-s-tunnel" in result.output
+    assert (store.list(), store.list_pending_api_runtimes()) == ({}, {})
