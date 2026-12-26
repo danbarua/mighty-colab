@@ -3041,3 +3041,20 @@ def test_a_failed_api_attempt_records_its_runtime_name_and_whether_it_was_delete
     [attempt] = orch.env.provision_attempts
     assert attempt.api_runtime == "runtimes/mc-first"
     assert attempt.api_runtime_deleted is False
+
+
+def test_a_kernel_websocket_that_never_opened_during_verify_has_its_own_reason(tmp_path):
+    from colab_cli.runtime import KernelWebSocketNotOpen
+
+    rt = MagicMock()
+    rt.execute_code.side_effect = KernelWebSocketNotOpen(60.0)
+    orch = _orch(tmp_path, runtime=rt)
+    orch.session_state = SimpleNamespace(url="https://u", token="t")
+
+    with pytest.raises(PhaseError) as exc:
+        orch.verify()
+
+    assert exc.value.reason.startswith("kernel websocket did not open during verify:")
+    assert "did not open within 60 s" in exc.value.reason
+    assert "Connection was lost" not in exc.value.reason
+    assert exc.value.retry_class == RetryClass.RETRY_SAME

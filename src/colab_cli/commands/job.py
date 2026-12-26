@@ -768,6 +768,7 @@ def apply(
             expired,
         )
 
+    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
     from colab_cli.runtime import ColabRuntime
 
     try:
@@ -798,7 +799,9 @@ def apply(
         plan=p,
         store=store,
         client=state.client,
-        runtime_factory=lambda url, token: ColabRuntime(url, token),
+        runtime_factory=lambda url, token: ColabRuntime(
+            url, token, connect_timeout=KERNEL_CONNECT_TIMEOUT
+        ),
         transport_factory=lambda s: JobTransport(s, state.client, state.store),
         session_store=state.store,
         emit=lambda m: typer.echo(m),

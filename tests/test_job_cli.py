@@ -4286,6 +4286,28 @@ def test_apply_with_the_api_allocator_gives_the_orchestrator_an_api_allocator(
     assert seen["allocator"].api.quota_project == "test-quota-project"
 
 
+def test_apply_gives_job_runtimes_the_job_kernel_connect_timeout(tmp_path, monkeypatch, mock_common_state):
+    from types import SimpleNamespace
+
+    import colab_cli.runtime as runtime_module
+    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
+
+    created = []
+    monkeypatch.setattr(
+        runtime_module, "ColabRuntime", lambda url, token, **kwargs: created.append(kwargs) or MagicMock()
+    )
+
+    def provision(self):
+        self.session_state = SimpleNamespace(name="phases", url="https://vm", token="x")
+        self.env.endpoint = "m-test"
+        self._runtime_handle()
+
+    result, _calls = _apply_with(monkeypatch, tmp_path, mock_common_state, provision=provision)
+
+    assert created == [{"connect_timeout": KERNEL_CONNECT_TIMEOUT}], result.output
+    assert KERNEL_CONNECT_TIMEOUT == 60.0
+
+
 def test_release_of_a_job_with_an_api_runtime_and_no_endpoint_deletes_the_runtime(monkeypatch):
     import colab_cli.commands.job as job_command
     from colab_cli.job.models import Cleanup, JobEnvelope

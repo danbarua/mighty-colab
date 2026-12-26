@@ -9,6 +9,15 @@ request and `issue #N` an issue in `danbarua/mighty-colab`.
 The other documents in `docs/job/` describe the current system. This one
 records what changed and what each claim rests on.
 
+### 2026-12-26: A job's kernel client waits 60 s for the websocket
+
+Three jobs failed in verify with `RuntimeError: Connection was lost` on 2026-12-22 to 2026-12-24 (issue #102). In each, the kernel websocket opened 14.9, 16.6 or 38.5 s after the kernel was created. The vendored kernel client waits 10 s (`REQUEST_TIMEOUT`) for the websocket and then continues without it, and the first execute then raised `Connection was lost`.
+
+- A job's kernel client now waits 60 s (`KERNEL_CONNECT_TIMEOUT`), which covers all three recorded delays. Other commands keep the 10 s wait.
+- `ColabRuntime` records whether the websocket was open when the channels started, and logs a WARNING when it was not. If it is still not open at the first execute, `ColabRuntime` raises `KernelWebSocketNotOpen`, and the job reason is `kernel websocket did not open during <phase>` (`retry_same`). A websocket that opened and later closed is still reported as `Connection was lost`.
+
+Evidence: unit tests only. No live run has used the 60 s wait yet.
+
 ### 2026-12-22: `job apply --allocator api` allocates through the Colab API
 
 On 2026-12-22 every `POST /tun/m/assign` for L4 and A100 returned HTTP 503 after about 30 s, while the Colab API's `create_runtime` allocated an L4. `--allocator api` creates the runtime through `POST /v1beta/runtimes` and then uses the tunnel assignment that the runtime also gets. (PR #98)

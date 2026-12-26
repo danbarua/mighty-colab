@@ -115,6 +115,10 @@ RUNNER_RESULT_POLL_SECONDS = 5
 # ceiling means the kernel itself is wedged.
 LAUNCH_TIMEOUT = 120.0
 VERIFY_TIMEOUT = 180.0
+# Seconds a job's kernel client waits for the kernel websocket to open. The
+# vendored client's default, 10 s, is shorter than the 14.9 to 38.5 s that
+# job VMs have taken to open it (issue #102).
+KERNEL_CONNECT_TIMEOUT = 60.0
 RESTART_TIMEOUT = 60.0
 
 
@@ -259,8 +263,12 @@ class KernelCallError(PhaseError):
     """
 
     def __init__(self, phase: Phase, error: BaseException, hints=None):
+        from colab_cli.runtime import KernelWebSocketNotOpen
+
         self.transport = _kernel_transport_failure(error)
-        if isinstance(error, KernelInterrupted):
+        if isinstance(error, KernelWebSocketNotOpen):
+            what = "kernel websocket did not open"
+        elif isinstance(error, KernelInterrupted):
             what = "kernel interrupted"
         elif self.transport:
             what = "kernel connection failed"
