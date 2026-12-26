@@ -665,17 +665,16 @@ def stop(
     name = state.resolve_session(session, command="stop")
     s = state.store.get(name)
     pending = state.store.get_pending_api_runtime(name)
-    if pending is not None:
+    if not s and pending is not None:
         _delete_pending_api_runtime(name, pending)
-        if not s:
-            if state.json_output:
-                emit_json(
-                    build_envelope(
-                        "ok", "stop", session=name, reason="api_runtime_deleted"
-                    ),
-                    model=StopEnvelope,
-                )
-            return
+        if state.json_output:
+            emit_json(
+                build_envelope(
+                    "ok", "stop", session=name, reason="api_runtime_deleted"
+                ),
+                model=StopEnvelope,
+            )
+        return
     if not s:
         # Idempotent by design: "not found" means the postcondition (no
         # session) already holds, not that teardown failed. Callers doing
@@ -741,6 +740,11 @@ def stop(
     state.store.remove(name)
     state.history.log_event(name, "session_terminated", {"reason": "user_requested"})
     typer.echo("[colab] Session terminated.")
+    # A pending record of the same name is handled after the live session is
+    # released, so a failed delete of the pending runtime (for example with
+    # no quota project) cannot keep the live VM allocated.
+    if pending is not None:
+        _delete_pending_api_runtime(name, pending)
     if state.json_output:
         emit_json(build_envelope("ok", "stop", session=name), model=StopEnvelope)
 

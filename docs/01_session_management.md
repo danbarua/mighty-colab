@@ -95,7 +95,7 @@ With `api`, `new` and `run` do the following:
 
 1. They resolve the quota project from `GOOGLE_CLOUD_QUOTA_PROJECT` or `"quota_project"` in `settings.json`. Without one, the command exits 1 with reason `quota_project_missing` before any request.
 2. They look up the runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for exits 1 with reason `accelerator_rejected`, and the envelope's `message` lists the eligible specs. Nothing is created.
-3. They write a pending API runtime record to `sessions.json`, then send the create request. The record is a `SessionState` with `api_runtime` set to the runtime name (`runtimes/mc-<id>`) and an empty token, URL and endpoint. It is stored under the key `pending-api-runtime:<session name>`, so a pending record for `new -s foo` does not replace an existing session `foo`.
+3. They write a pending API runtime record to `sessions.json`, then send the create request. The record is a `SessionState` with `api_runtime` set to the runtime name (`runtimes/mc-<id>`) and an empty token, URL and endpoint. It is stored under the key `pending-api-runtime:<session name>`, so a pending record for `new -s foo` does not replace an existing session `foo`. If the session name already has a pending record, the command exits 1 with reason `pending_api_runtime_exists` and creates nothing; the existing record is kept, so `stop -s <name>` can still delete its runtime.
 4. They find the runtime in the tunnel assignment listing by its proxy URL, remove the pending record, and write the session record. The session record stores `api_runtime`. From here the session behaves as a tunnel allocation: `exec`, keep-alive and `stop` use the tunnel endpoint.
 
 If the create request or the listing lookup fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms that it is gone:
@@ -123,7 +123,7 @@ The `assign_error` history event of a failed API allocation records `allocator`,
     - `authuser`: 0.
     - `<endpoint>`: The unique session identifier returned during assignment (e.g., `tpu-v5e1-s-kkb-...`).
 - **Cleanup**: Remove the session from the local state file upon successful 204 response.
-- **Pending API runtime record**: when `sessions.json` holds a pending API runtime record for the session name (section 1a), `stop -s <name>` first deletes that runtime with the Colab API and confirms with `runtimes.get` that it is gone:
+- **Pending API runtime record**: when `sessions.json` holds a pending API runtime record for the session name (section 1a), `stop -s <name>` deletes that runtime with the Colab API and confirms with `runtimes.get` that it is gone. When a session record of the same name also exists, `stop` releases that session first, so a failed delete of the pending runtime does not keep the session's VM allocated. The outcomes of the delete:
     - Confirmed: the record is removed and a `api_runtime_deleted` history event is logged. With no session record of that name, the command exits 0 with reason `api_runtime_deleted`.
     - Not confirmed: the record is kept and the command exits 1 with reason `api_runtime_delete_failed`.
     - No quota project: the record is kept and the command exits 1 with reason `quota_project_missing`.

@@ -403,3 +403,80 @@ def test_the_mcp_new_and_run_tools_offer_both_allocators(tool):
     schema = next(t for t in tools if t.name == tool).input_schema
 
     assert schema["properties"]["allocator"]["enum"] == ["tunnel", "api"]
+
+
+# -- the same session name twice --------------------------------------------
+
+
+def test_a_second_pending_record_for_the_same_name_is_refused_and_the_first_is_kept(tmp_path):
+    from colab_cli.state import PendingApiRuntimeExists
+
+    store = StateStore(str(tmp_path / "sessions.json"))
+    store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-first"))
+
+    with pytest.raises(PendingApiRuntimeExists):
+        store.add_pending_api_runtime("s", _pending(runtime="runtimes/mc-second"))
+
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-first"
+
+
+def test_new_with_the_api_allocator_creates_nothing_while_the_name_has_a_pending_record(
+    store, mock_common_state, monkeypatch
+):
+    store.add_pending_api_runtime("s", _pending())
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, ["new", "-s", "s", "--allocator", "api"])
+
+    assert result.exit_code == 1
+    envelope = _envelope(result)
+    assert envelope["reason"] == "pending_api_runtime_exists"
+    assert "runtimes/mc-old" in envelope["message"]
+    assert "stop -s s" in envelope["message"]
+    assert api.created == []
+    assert api.deleted == []
+    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-old"
+
+
+def test_stop_releases_a_live_session_before_a_failed_delete_of_its_pending_runtime(
+    store, mock_common_state, monkeypatch
+):
+    from colab_cli.colab_api import QuotaProjectMissing
+
+    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s-live"))
+    store.add_pending_api_runtime("s", _pending())
+
+    def missing(_state):
+        raise QuotaProjectMissing("no quota project")
+
+    monkeypatch.setattr("colab_cli.colab_api.api_client_for", missing)
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, ["stop", "-s", "s"])
+
+    assert result.exit_code == 1
+    assert _envelope(result)["reason"] == "quota_project_missing"
+    mock_common_state.client.unassign.assert_called_once_with("m-s-live")
+    assert store.get("s") is None
+    assert store.get_pending_api_runtime("s") is not None
+
+
+def test_stop_releases_a_live_session_and_deletes_its_pending_runtime(store, mock_common_state, monkeypatch):
+    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s-live"))
+    store.add_pending_api_runtime("s", _pending())
+    api = FakeApi(store)
+    _use_api(monkeypatch, api)
+    mock_common_state.json_output = True
+
+    result = runner.invoke(app, ["stop", "-s", "s"])
+
+    assert result.exit_code == 0, result.output
+    envelope = _envelope(result)
+    assert (envelope["status"], envelope["session"]) == ("ok", "s")
+    assert "reason" not in envelope
+    mock_common_state.client.unassign.assert_called_once_with("m-s-live")
+    assert api.deleted == ["runtimes/mc-old"]
+    assert store.get("s") is None
+    assert store.list_pending_api_runtimes() == {}

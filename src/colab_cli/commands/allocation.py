@@ -17,7 +17,9 @@ With `--allocator api`, the runtime name is written to sessions.json as a
 pending API runtime record before the create request. The record is removed
 when the allocation succeeds or when the runtime is confirmed deleted after a
 failure. A record that remains names a runtime that may still exist; `stop -s
-<name>` deletes it and `sessions` lists it.
+<name>` deletes it and `sessions` lists it. While it remains, another
+`--allocator api` allocation for the same session name exits 1 with reason
+`pending_api_runtime_exists` and creates nothing.
 """
 
 import uuid
@@ -42,7 +44,7 @@ from colab_cli.colab_api import (
     RuntimeSpecIneligible,
     api_client_for,
 )
-from colab_cli.state import SessionState
+from colab_cli.state import PendingApiRuntimeExists, SessionState
 from colab_cli.utils import get_status_code
 
 
@@ -92,8 +94,10 @@ def allocate_vm(
 
     `failure_reason` is the envelope reason for an allocation failure that has
     no more specific reason (`new_failed` for `new`, `assign_failed` for
-    `run`). A rejected accelerator exits 1 with reason `accelerator_rejected`;
-    any other failure emits `failure_reason` and re-raises.
+    `run`). A rejected accelerator exits 1 with reason `accelerator_rejected`,
+    and an existing pending API runtime record for `name` exits 1 with reason
+    `pending_api_runtime_exists`; any other failure emits `failure_reason`
+    and re-raises.
     """
     if api_allocator is None:
         return _allocate_through_tunnel(
@@ -243,6 +247,18 @@ def _allocate_through_api(
         )
         if isinstance(e, RuntimeSpecIneligible):
             _reject_accelerator(command, accelerator, http_status=None, detail=str(e))
+        if isinstance(e, PendingApiRuntimeExists):
+            # Raised by record_pending, before the create request: nothing
+            # was created.
+            if state.json_output:
+                emit_json(
+                    build_envelope(
+                        "error", command, exit_code=1, reason="pending_api_runtime_exists",
+                        message=str(e),
+                    )
+                )
+            typer.echo(f"[colab] {e}", err=True)
+            raise typer.Exit(1) from None
         if state.json_output:
             detail = {"message": str(e)} if isinstance(e, ColabApiError) else {}
             emit_json(

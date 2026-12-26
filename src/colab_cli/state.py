@@ -75,6 +75,21 @@ class SessionState(BaseModel):
 PENDING_API_RUNTIME_PREFIX = "pending-api-runtime:"
 
 
+class PendingApiRuntimeExists(Exception):
+    """Session `name` already has a pending API runtime record, whose
+    runtime `api_runtime` may still exist. The record is not replaced, so
+    the runtime it names stays deletable with `stop -s <name>`."""
+
+    def __init__(self, name: str, api_runtime: Optional[str]):
+        self.name = name
+        self.api_runtime = api_runtime
+        super().__init__(
+            f"session '{name}' already has a pending API runtime record for "
+            f"{api_runtime}, which may still exist and be billing; "
+            f"`stop -s {name}` deletes it"
+        )
+
+
 class Settings(BaseModel):
     update_url: str = "https://pypi.org/pypi/mighty-colab/json"
     last_check: Optional[datetime] = None
@@ -220,12 +235,17 @@ class StateStore(_LockedFileStore):
             }
 
     def add_pending_api_runtime(self, name: str, record: SessionState) -> None:
-        """Record an API runtime for session `name` before its create request."""
+        """Record an API runtime for session `name` before its create request.
+        Raises PendingApiRuntimeExists when `name` already has a pending
+        record."""
         if not record.is_pending_api_runtime:
             raise ValueError("a pending API runtime record needs api_runtime and no endpoint")
+        key = PENDING_API_RUNTIME_PREFIX + name
         with self._lock_exclusive() as f:
             sessions = self._load_raw(f)
-            sessions[PENDING_API_RUNTIME_PREFIX + name] = record
+            if key in sessions:
+                raise PendingApiRuntimeExists(name, sessions[key].api_runtime)
+            sessions[key] = record
             self._save_raw(f, sessions)
 
     def get_pending_api_runtime(self, name: str) -> Optional[SessionState]:
