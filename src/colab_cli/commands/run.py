@@ -39,12 +39,8 @@ import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import (
-    Accelerator,
     ColabRequestError,
     HIGH_MEM_ONLY_ACCELERATORS,
-    PostAssignmentResponse,
-    Shape,
-    response_body_if_json,
 )
 from colab_cli.commands.execution import (
     _build_env_prelude,
@@ -72,7 +68,13 @@ from colab_cli.commands.session import (
 )
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState
-from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
+from colab_cli.colab_api import Allocator
+from colab_cli.commands.allocation import allocate_vm, api_allocator_for
+from colab_cli.commands.options import (
+    AllocatorOption,
+    AssignTimeoutOption,
+    DEFAULT_ASSIGN_TIMEOUT,
+)
 from colab_cli.utils import get_status_code, is_terminal_error
 
 
@@ -236,6 +238,7 @@ def run_command(
         ),
     ] = False,
     assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
+    allocator: AllocatorOption = Allocator.TUNNEL,
     keep: Annotated[
         bool,
         typer.Option(
@@ -381,81 +384,20 @@ def run_command(
             err=True,
         )
 
-    typer.echo(f"[colab] Creating session '{name}'...", err=True)
-    try:
-        res = state.client.assign(
-            uuid.uuid4(),
-            variant=variant,
-            accelerator=accelerator,
-            shape=shape,
-            read_timeout=assign_timeout,
-        )
-    except Exception as e:
-        # Mirror `colab new`'s friendly accelerator-quota message -- and,
-        # like `new`, give --json callers a JSON body for it and for any
-        # other assign failure, instead of a bare traceback (non-json
-        # behavior is untouched by this). Also mirrors `new`'s history
-        # logging: assign failure previously left no trace here either.
-        state.history.log_event(
-            name,
-            "assign_error",
-            {
-                "status_code": get_status_code(e),
-                "error_type": type(e).__name__,
-                "error": str(e)[:500],
-                "response_body": response_body_if_json(e),
-                "variant": variant.value,
-                "accelerator": accelerator.value,
-                "assign_timeout": assign_timeout,
-            },
-        )
-        if (
-            isinstance(e, ColabRequestError)
-            and get_status_code(e) == 400
-            and accelerator != Accelerator.NONE
-        ):
-            if state.json_output:
-                emit_json(
-                    build_envelope(
-                        "error",
-                        "run",
-                        exit_code=1,
-                        reason="accelerator_rejected",
-                        http_status=400,
-                    )
-                )
-            typer.echo(
-                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
-                "You may not have quota or entitlement for this accelerator on "
-                "your account. Try a different one (e.g. --gpu T4) or omit "
-                "--gpu/--tpu for a CPU runtime.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        if state.json_output:
-            emit_json(
-                build_envelope(
-                    "error",
-                    "run",
-                    exit_code=1,
-                    reason="assign_failed",
-                    http_status=get_status_code(e),
-                )
-            )
-        raise
+    api_allocator = api_allocator_for("run", allocator)
 
-    if isinstance(res, PostAssignmentResponse):
-        token = res.runtime_proxy_info.token
-        url = res.runtime_proxy_info.url
-        endpoint = res.endpoint
-    else:
-        token = (
-            res.runtime_proxy_info.token
-            if hasattr(res, "runtime_proxy_info")
-            else getattr(res, "runtime_proxy_token", "")
-        )
-        url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
-        endpoint = res.endpoint
+    typer.echo(f"[colab] Creating session '{name}'...", err=True)
+    vm = allocate_vm(
+        command="run",
+        name=name,
+        variant=variant,
+        accelerator=accelerator,
+        shape=shape,
+        assign_timeout=assign_timeout,
+        api_allocator=api_allocator,
+        failure_reason="assign_failed",
+    )
+    token, url, endpoint = vm.token, vm.url, vm.endpoint
 
     s = SessionState(
         name=name,
@@ -464,9 +406,8 @@ def run_command(
         endpoint=endpoint,
         variant=variant.value,
         accelerator=accelerator.value,
-        machine_shape=(
-            Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
-        ),
+        machine_shape=vm.machine_shape,
+        api_runtime=vm.api_runtime,
     )
 
     if no_keepalive:
@@ -552,6 +493,9 @@ def run_command(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        # Kernel websockets on API-created VMs have taken 14.9 to 38.5 s to
+        # open (issue #102), longer than the client's 10 s default.
+        connect_timeout=_api_kernel_connect_timeout() if api_allocator is not None else None,
     )
 
     terminal_pruned: Optional[bool] = None
@@ -745,3 +689,11 @@ def register(app: typer.Typer) -> None:
             "ignore_unknown_options": True,
         },
     )(run_command)
+
+
+def _api_kernel_connect_timeout() -> float:
+    # Imported here: colab_cli.job.orchestrator is large and `run` without
+    # `--allocator api` does not need it.
+    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
+
+    return KERNEL_CONNECT_TIMEOUT

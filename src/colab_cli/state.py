@@ -57,6 +57,22 @@ class SessionState(BaseModel):
     keep_alive_disabled: bool = False
     exec_pid: Optional[int] = None
     exec_log_path: Optional[str] = None
+    # `new`/`run --allocator api`: the Colab API runtime name
+    # (`runtimes/mc-<id>`). None for a tunnel allocation.
+    api_runtime: Optional[str] = None
+
+    @property
+    def is_pending_api_runtime(self) -> bool:
+        """A record written before a Colab API create request: it names the
+        runtime but has no tunnel endpoint yet."""
+        return bool(self.api_runtime) and not self.endpoint
+
+
+# sessions.json key prefix of a pending API runtime record. The record is a
+# SessionState with `api_runtime` set and empty `token`, `url` and `endpoint`,
+# so a CLI version without this field still loads the file. A separate key
+# keeps a pending `new -s foo` from replacing the record of a live `foo`.
+PENDING_API_RUNTIME_PREFIX = "pending-api-runtime:"
 
 
 class Settings(BaseModel):
@@ -174,11 +190,16 @@ class StateStore(_LockedFileStore):
             self._save_raw(f, sessions)
 
     def get(self, name: str) -> Optional[SessionState]:
+        """A session record by name. Pending API runtime records are not
+        sessions and are never returned; see `get_pending_api_runtime`."""
         with self._lock_shared() as f:
             if f is None:
                 return None
             sessions = self._load_raw(f)
-            return sessions.get(name)
+            found = sessions.get(name)
+            if found is None or found.is_pending_api_runtime:
+                return None
+            return found
 
     def remove(self, name: str):
         with self._lock_exclusive() as f:
@@ -188,7 +209,41 @@ class StateStore(_LockedFileStore):
                 self._save_raw(f, sessions)
 
     def list(self) -> Dict[str, SessionState]:
+        """Session records by name, without pending API runtime records."""
         with self._lock_shared() as f:
             if f is None:
                 return {}
-            return self._load_raw(f)
+            return {
+                k: v
+                for k, v in self._load_raw(f).items()
+                if not k.startswith(PENDING_API_RUNTIME_PREFIX) and not v.is_pending_api_runtime
+            }
+
+    def add_pending_api_runtime(self, name: str, record: SessionState) -> None:
+        """Record an API runtime for session `name` before its create request."""
+        if not record.is_pending_api_runtime:
+            raise ValueError("a pending API runtime record needs api_runtime and no endpoint")
+        with self._lock_exclusive() as f:
+            sessions = self._load_raw(f)
+            sessions[PENDING_API_RUNTIME_PREFIX + name] = record
+            self._save_raw(f, sessions)
+
+    def get_pending_api_runtime(self, name: str) -> Optional[SessionState]:
+        with self._lock_shared() as f:
+            if f is None:
+                return None
+            return self._load_raw(f).get(PENDING_API_RUNTIME_PREFIX + name)
+
+    def remove_pending_api_runtime(self, name: str) -> None:
+        self.remove(PENDING_API_RUNTIME_PREFIX + name)
+
+    def list_pending_api_runtimes(self) -> Dict[str, SessionState]:
+        """Pending API runtime records by session name."""
+        with self._lock_shared() as f:
+            if f is None:
+                return {}
+            return {
+                k[len(PENDING_API_RUNTIME_PREFIX):]: v
+                for k, v in self._load_raw(f).items()
+                if k.startswith(PENDING_API_RUNTIME_PREFIX)
+            }

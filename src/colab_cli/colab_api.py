@@ -38,6 +38,7 @@ import logging
 import os
 import time
 import uuid
+from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 
 
@@ -113,6 +114,13 @@ _VARIANT = {
 _SHAPE = {None: "SHAPE_STANDARD", Shape.STANDARD: "SHAPE_STANDARD", Shape.HIGH_RAM: "SHAPE_HIGHMEM"}
 
 
+class Allocator(str, Enum):
+    """How `new`, `run` and `job apply` allocate a VM."""
+
+    TUNNEL = "tunnel"  # /tun/m/assign, the endpoint the Colab web UI uses
+    API = "api"  # the Colab API, colaboratory.googleapis.com
+
+
 class QuotaProjectMissing(Exception):
     """No quota project is configured for the Colab API."""
 
@@ -150,6 +158,11 @@ class ColabApiError(Exception):
             if part
         )
         super().__init__(redact_log_text(f"{message} ({detail})" if detail else message))
+
+
+class RuntimeSpecIneligible(ColabApiError):
+    """The account has no eligible runtime spec for the requested variant,
+    accelerator and shape. Raised before any runtime is created."""
 
 
 def resolve_quota_project(settings) -> str:
@@ -318,7 +331,7 @@ class ApiAllocator:
             if spec.get("key") == wanted and spec.get("eligible"):
                 return wanted
         eligible = ", ".join(_spec_label(s["key"]) for s in specs if s.get("eligible") and "key" in s)
-        raise ColabApiError(
+        raise RuntimeSpecIneligible(
             f"the account is not eligible for the runtime spec {_spec_label(wanted)}; "
             f"eligible specs: {eligible or 'none'}",
             retry_class=RetryClass.RETRY_DIFFERENT,
@@ -383,23 +396,25 @@ class ApiAllocator:
     def _delete_after_failure(self, name: str) -> bool:
         """Delete `name` and confirm with `runtimes.get` that it is gone.
         Returns True only when the runtime is confirmed absent."""
-        try:
-            self.api.delete_runtime(name)
-            if self.api.runtime_exists(name):
-                _logger.warning(
-                    "%s still exists after its delete, following a failed allocation; "
-                    "the runtime may be billing", name,
-                )
-                return False
+        problem = delete_runtime_confirmed(self.api, name)
+        if problem is None:
             _logger.warning("deleted %s after its allocation failed", name)
             return True
-        except Exception as error:  # noqa: BLE001 - the original failure propagates
-            _logger.warning(
-                "deleting %s after its allocation failed also failed: %s: %s; "
-                "the runtime may still be billing",
-                name, type(error).__name__, error,
-            )
-            return False
+        _logger.warning("after a failed allocation, %s; the runtime may be billing", problem)
+        return False
+
+
+def delete_runtime_confirmed(api: ColabApiClient, name: str) -> Optional[str]:
+    """Delete the runtime `name` and confirm with `runtimes.get` that it is
+    gone. Returns None when the runtime is confirmed absent, otherwise a
+    description of what failed. Never raises."""
+    try:
+        api.delete_runtime(name)
+        if api.runtime_exists(name):
+            return f"{name} still exists after its delete"
+        return None
+    except Exception as error:  # noqa: BLE001 - every caller records the outcome
+        return f"deleting {name} failed: {type(error).__name__}: {error}"
 
 
 def release_api_runtime(api: ColabApiClient, name: str):

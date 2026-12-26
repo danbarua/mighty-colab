@@ -56,6 +56,8 @@ local record collection as a whole, and doesn't touch the VM.
 | `tunnel` (default) | `POST /tun/m/assign` on colab.research.google.com, the endpoint the Colab web UI uses | nothing beyond sign-in |
 | `api` | `POST /v1beta/runtimes` on colaboratory.googleapis.com (the Colab API's create_runtime) | a quota project |
 
+`new` and `run` accept the same `--allocator` option; `docs/01_session_management.md` (section 1a) describes how they record the runtime.
+
 The quota project is a Google Cloud project with `colaboratory.googleapis.com` enabled. Apply reads it from the `GOOGLE_CLOUD_QUOTA_PROJECT` environment variable, then from `"quota_project"` in `~/.config/colab-cli/settings.json`, and sends it as `x-goog-user-project`. Without one, apply fails before provisioning with reason `quota_project_missing`. `--async` passes `--allocator` to the detached apply.
 
 With `api`, provision does the following for each accelerator in `accelerator.prefer`:

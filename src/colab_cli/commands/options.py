@@ -17,6 +17,7 @@ import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import DEFAULT_ASSIGN_READ_TIMEOUT
+from colab_cli.colab_api import Allocator
 
 ASSIGN_TIMEOUT_MIN_SECONDS = 1.0
 
@@ -35,3 +36,19 @@ AssignTimeoutOption = Annotated[
 ]
 
 DEFAULT_ASSIGN_TIMEOUT = DEFAULT_ASSIGN_READ_TIMEOUT
+
+# `new` and `run`; `job apply` defines its own help text, which also names
+# the envelope field.
+AllocatorOption = Annotated[
+    Allocator,
+    typer.Option(
+        "--allocator",
+        case_sensitive=False,
+        help=(
+            "How to allocate the VM: `tunnel` (/tun/m/assign, the default) or "
+            "`api` (the Colab API's create_runtime). `api` needs a quota "
+            "project with colaboratory.googleapis.com enabled, from "
+            "GOOGLE_CLOUD_QUOTA_PROJECT or `quota_project` in settings.json."
+        ),
+    ),
+]

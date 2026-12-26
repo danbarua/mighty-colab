@@ -26,14 +26,19 @@ from colab_cli.client import (
     Accelerator,
     ColabRequestError,
     HIGH_MEM_ONLY_ACCELERATORS,
-    PostAssignmentResponse,
     Shape,
     Variant,
     resolve_assign_shape,
     response_body_if_json,
     shape_display_label,
 )
-from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
+from colab_cli.colab_api import Allocator
+from colab_cli.commands.allocation import allocate_vm, api_allocator_for
+from colab_cli.commands.options import (
+    AllocatorOption,
+    AssignTimeoutOption,
+    DEFAULT_ASSIGN_TIMEOUT,
+)
 from colab_cli.utils import get_status_code
 from colab_cli.state import SessionState
 from colab_cli.runtime import ColabRuntime
@@ -278,6 +283,7 @@ def new(
         ),
     ] = False,
     assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
+    allocator: AllocatorOption = Allocator.TUNNEL,
 ):
     """Create a new session"""
     from colab_cli.common import build_envelope, emit_json, state
@@ -293,97 +299,20 @@ def new(
             err=True,
         )
 
+    api_allocator = api_allocator_for("new", allocator)
+
     typer.echo(f"[colab] Creating session '{name}'...")
-    try:
-        res = state.client.assign(
-            uuid.uuid4(),
-            variant=variant,
-            accelerator=accelerator,
-            shape=shape,
-            read_timeout=assign_timeout,
-        )
-    except Exception as e:
-        # Assign failure is the one error that gates every `new`/`run`
-        # invocation, and previously left zero trace in session history --
-        # unlike keep-alive's own error path, which always logs. Log it
-        # here, before either branch below, so it's captured regardless of
-        # which message the caller sees. `name` isn't persisted to the
-        # store yet, but `log_event` doesn't require that.
-        state.history.log_event(
-            name,
-            "assign_error",
-            {
-                "status_code": get_status_code(e),
-                "error_type": type(e).__name__,
-                "error": str(e)[:500],
-                "response_body": response_body_if_json(e),
-                "variant": variant.value,
-                "accelerator": accelerator.value,
-                "assign_timeout": assign_timeout,
-            },
-        )
-        # The Colab backend returns 400 when the caller is not entitled to the
-        # requested accelerator (e.g. no A100 quota). Translate that to a
-        # friendly, actionable message instead of a raw traceback. We only
-        # interpret it this way when an accelerator was actually requested;
-        # otherwise we fall through to the generic wrap below. Confirmed live
-        # (docs/AGENT_USABILITY_LEARNINGS.md): the 400 body is Google's
-        # generic frontend error page, not structured JSON -- there's no
-        # finer-grained reason (quota vs. entitlement) to recover here, so
-        # one honest reason code, not two guessed ones.
-        if (
-            isinstance(e, ColabRequestError)
-            and get_status_code(e) == 400
-            and accelerator != Accelerator.NONE
-        ):
-            if state.json_output:
-                emit_json(
-                    build_envelope(
-                        "error",
-                        "new",
-                        exit_code=1,
-                        reason="accelerator_rejected",
-                        http_status=400,
-                    )
-                )
-            typer.echo(
-                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
-                "You may not have quota or entitlement for this accelerator on "
-                "your account. Try a different one (e.g. --gpu T4) or omit "
-                "--gpu/--tpu for a CPU runtime.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        # Genuine unexpected failure (any other ColabRequestError, or a
-        # non-HTTP failure like a network error) -- best-effort: give
-        # --json callers a JSON body instead of a bare traceback before it
-        # propagates unchanged (non-json behavior is untouched by this).
-        if state.json_output:
-            emit_json(
-                build_envelope(
-                    "error",
-                    "new",
-                    exit_code=1,
-                    reason="new_failed",
-                    http_status=get_status_code(e),
-                )
-            )
-        raise
-
-    if isinstance(res, PostAssignmentResponse):
-        token = res.runtime_proxy_info.token
-        url = res.runtime_proxy_info.url
-        endpoint = res.endpoint
-    else:
-        token = (
-            res.runtime_proxy_info.token
-            if hasattr(res, "runtime_proxy_info")
-            else getattr(res, "runtime_proxy_token", "")
-        )
-        url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
-        endpoint = res.endpoint
-
-    # Importing locally to avoid a top-level circular import via auth.
+    vm = allocate_vm(
+        command="new",
+        name=name,
+        variant=variant,
+        accelerator=accelerator,
+        shape=shape,
+        assign_timeout=assign_timeout,
+        api_allocator=api_allocator,
+        failure_reason="new_failed",
+    )
+    token, url, endpoint = vm.token, vm.url, vm.endpoint
 
     s = SessionState(
         name=name,
@@ -392,9 +321,8 @@ def new(
         endpoint=endpoint,
         variant=variant.value,
         accelerator=accelerator.value,
-        machine_shape=(
-            Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
-        ),
+        machine_shape=vm.machine_shape,
+        api_runtime=vm.api_runtime,
     )
 
     if no_keepalive:
@@ -526,10 +454,11 @@ def sessions_command():
     from colab_cli.envelopes import SessionListEnvelope
 
     sessions, assignments = state.sync_sessions()
+    pending = _pending_api_runtime_infos()
     if not assignments:
         if state.json_output:
             emit_json(
-                build_envelope("ok", "sessions", sessions=[]),
+                build_envelope("ok", "sessions", sessions=[], **pending),
                 model=SessionListEnvelope,
             )
         typer.echo("[colab] No active sessions found on server.")
@@ -584,9 +513,34 @@ def sessions_command():
 
     if state.json_output:
         emit_json(
-            build_envelope("ok", "sessions", sessions=session_infos),
+            build_envelope("ok", "sessions", sessions=session_infos, **pending),
             model=SessionListEnvelope,
         )
+
+
+def _pending_api_runtime_infos() -> dict:
+    """Print each pending API runtime record and return them as the
+    `pending_api_runtimes` envelope field, or {} when there are none."""
+    from colab_cli.common import state
+
+    infos = []
+    for name, record in sorted(state.store.list_pending_api_runtimes().items()):
+        typer.echo(
+            f"[colab] [{name}] {record.api_runtime}: recorded before its create "
+            f"request, with no session. It may still exist; "
+            f"`stop -s {name}` deletes it.",
+            err=True,
+        )
+        infos.append(
+            {
+                "name": name,
+                "api_runtime": record.api_runtime,
+                "accelerator": record.accelerator,
+                "variant": record.variant,
+                "machine_shape": record.machine_shape,
+            }
+        )
+    return {"pending_api_runtimes": infos} if infos else {}
 
 
 def _print_status_for(s: SessionState) -> dict:
@@ -710,6 +664,18 @@ def stop(
 
     name = state.resolve_session(session, command="stop")
     s = state.store.get(name)
+    pending = state.store.get_pending_api_runtime(name)
+    if pending is not None:
+        _delete_pending_api_runtime(name, pending)
+        if not s:
+            if state.json_output:
+                emit_json(
+                    build_envelope(
+                        "ok", "stop", session=name, reason="api_runtime_deleted"
+                    ),
+                    model=StopEnvelope,
+                )
+            return
     if not s:
         # Idempotent by design: "not found" means the postcondition (no
         # session) already holds, not that teardown failed. Callers doing
@@ -777,6 +743,51 @@ def stop(
     typer.echo("[colab] Session terminated.")
     if state.json_output:
         emit_json(build_envelope("ok", "stop", session=name), model=StopEnvelope)
+
+
+def _delete_pending_api_runtime(name: str, pending: SessionState) -> None:
+    """Delete the runtime of a pending API runtime record and remove the
+    record once `runtimes.get` confirms the runtime is gone. On failure,
+    keeps the record and exits 1."""
+    from colab_cli.colab_api import (
+        QuotaProjectMissing,
+        api_client_for,
+        delete_runtime_confirmed,
+    )
+    from colab_cli.common import build_envelope, emit_json, state
+    from colab_cli.envelopes import StopEnvelope
+
+    def fail(reason: str, message: str) -> None:
+        if state.json_output:
+            emit_json(
+                build_envelope(
+                    "error", "stop", exit_code=1, reason=reason, session=name, message=message
+                ),
+                model=StopEnvelope,
+            )
+        typer.echo(f"[colab] {message}", err=True)
+        raise typer.Exit(1)
+
+    typer.echo(f"[colab] Deleting {pending.api_runtime} (session '{name}' has no endpoint)...")
+    try:
+        api = api_client_for(state)
+    except QuotaProjectMissing as error:
+        fail(
+            "quota_project_missing",
+            f"{error} The pending record of {pending.api_runtime} was kept.",
+        )
+    problem = delete_runtime_confirmed(api, pending.api_runtime)
+    if problem is not None:
+        fail(
+            "api_runtime_delete_failed",
+            f"{problem}. The runtime may still be billing; the pending record "
+            f"was kept so you can retry with `stop -s {name}`.",
+        )
+    state.store.remove_pending_api_runtime(name)
+    state.history.log_event(
+        name, "api_runtime_deleted", {"api_runtime": pending.api_runtime, "reason": "user_requested"}
+    )
+    typer.echo(f"[colab] Deleted {pending.api_runtime}.")
 
 
 def spawn_keep_alive(

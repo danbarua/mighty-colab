@@ -93,6 +93,11 @@ def mock_common_state(mocker, tmp_path):
 
     # Setup standard mocks for properties
     mock_state.store = MagicMock()
+    # A MagicMock method returns a truthy MagicMock, which `stop` and
+    # `sessions` would read as a pending API runtime record. Pin the store's
+    # real answer for a file with no pending records.
+    mock_state.store.get_pending_api_runtime.return_value = None
+    mock_state.store.list_pending_api_runtimes.return_value = {}
     mock_state.client = MagicMock()
     mock_state.history = MagicMock()
 

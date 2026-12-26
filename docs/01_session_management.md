@@ -1,5 +1,7 @@
 ---
 log:
+2026-12-26: `new` and `run` accept `--allocator api`, which allocates the VM through the Colab API's create_runtime, as `job apply --allocator api` does (issue #100). Before the create request, the runtime name is written to sessions.json as a pending API runtime record, so a runtime whose allocation was interrupted can be found with `sessions` and deleted with `stop -s <name>`. Covered by `tests/test_allocator_api_sessions.py`, against a real `StateStore` and a fake Colab API client.
+
 2026-10-06: `new`, `run` and `job apply` accept `--no-keepalive`, which sends no pre-flight ping and starts no keep-alive daemon; the session records `keep_alive_disabled`, and `sessions`/`status` report its keep-alive as `disabled`. Upstream removed its keep-alive pings on 2026-09-25 (googlecolab/google-colab-cli#144). Three CPU jobs with a 180-minute idle workload kept their VMs for the whole run: one with keep-alive off and nothing reading the VM, one with keep-alive off and `apply` polling, and one with the daemon running (`integration/soak_job_keep_alive`). GPU VMs were not tested. `mighty-colab usage` (a port of upstream's `colab usage`) shows the account's compute-unit balance and hourly rate.
 
 2026-09-13: Fixed [#10](https://github.com/danbarua/mighty-colab/issues/10): `sessions` and `status` now expose per-session keep-alive health in human and JSON output. The persisted consecutive-failure count increments for every failed pre-flight or daemon ping and resets after success; the summary reports last-success age and a local retention risk. It deliberately does not emit a reclamation-imminent claim because Colab exposes no deadline and the repository has not measured one. One live OAuth CPU session reported `healthy`, zero failures, and `normal` risk in both output modes; after terminating that session's daemon, JSON reported `stopped` and `elevated`, and the assignment was then released.
@@ -81,6 +83,33 @@ The CLI maps user flags to these backend parameters:
 - **State Persistence**: The response contains a `token` and potentially a backend URL or identifier. We will store this in a local JSON file (default `~/.config/colab-cli/sessions.json`).
     - Format: `{ "session_name": { "token": "...", "backend_url": "...", "hardware": "..." } }`
 
+### 1a. Allocating through the Colab API (`new --allocator api`, `run --allocator api`)
+`--allocator` chooses how `new` and `run` allocate the VM. The values and the quota project are the same as for `job apply` (see `docs/job/usage.md`):
+
+| Value | Request |
+|---|---|
+| `tunnel` (default) | `POST /tun/m/assign`, as described above |
+| `api` | `POST /v1beta/runtimes` on colaboratory.googleapis.com, the Colab API's create_runtime |
+
+With `api`, `new` and `run` do the following:
+
+1. They resolve the quota project from `GOOGLE_CLOUD_QUOTA_PROJECT` or `"quota_project"` in `settings.json`. Without one, the command exits 1 with reason `quota_project_missing` before any request.
+2. They look up the runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for exits 1 with reason `accelerator_rejected`, and the envelope's `message` lists the eligible specs. Nothing is created.
+3. They write a pending API runtime record to `sessions.json`, then send the create request. The record is a `SessionState` with `api_runtime` set to the runtime name (`runtimes/mc-<id>`) and an empty token, URL and endpoint. It is stored under the key `pending-api-runtime:<session name>`, so a pending record for `new -s foo` does not replace an existing session `foo`.
+4. They find the runtime in the tunnel assignment listing by its proxy URL, remove the pending record, and write the session record. The session record stores `api_runtime`. From here the session behaves as a tunnel allocation: `exec`, keep-alive and `stop` use the tunnel endpoint.
+
+If the create request or the listing lookup fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms that it is gone:
+
+- When the delete is confirmed, the pending record is removed. The command exits 1 with reason `new_failed` (`new`) or `assign_failed` (`run`); for a Colab API error, the envelope's `message` carries the google.rpc status and ErrorInfo reason.
+- When the delete is not confirmed, the pending record is kept, and stderr names the runtime and `stop -s <name>`.
+- An interrupt (Ctrl-C) during the create also deletes the runtime, and removes the pending record when the delete is confirmed.
+
+The `assign_error` history event of a failed API allocation records `allocator`, `api_status`, `api_reason`, `api_runtime` and `api_runtime_deleted`, in addition to the tunnel fields.
+
+`run --allocator api` waits up to 60 s for the kernel websocket to open (`job.orchestrator.KERNEL_CONNECT_TIMEOUT`), because websockets on API-created VMs have taken 14.9 to 38.5 s to open (issue #102). `exec` and the tunnel path keep the client's 10 s wait.
+
+`StateStore.get` and `StateStore.list` do not return pending records, so `sync_sessions` never prunes them and session resolution never selects them. `stop` without `-s` therefore cannot find a pending record; pass the session name. A CLI version older than this change loads a pending record as a session with an empty endpoint: its `sync_sessions` can prune the record, and a write by that version drops `api_runtime` from every record.
+
 ### 2. Session Status (`colab status`)
 - **Source**: The local `SessionState.running` marker, after `sync_sessions()` reconciles whether the assignment still exists on the backend. The command does not query the VM or kernel for activity.
 - **Output Contract**: Plain-text and `--json` status values are prefixed `LAST-KNOWN-LOCAL` (for example, `LAST-KNOWN-LOCAL IDLE` or `LAST-KNOWN-LOCAL BUSY (exec.py)`). `BUSY` means a CLI-started command recorded itself locally; `IDLE` means no such local marker exists. Neither value claims current remote execution state.
@@ -94,10 +123,15 @@ The CLI maps user flags to these backend parameters:
     - `authuser`: 0.
     - `<endpoint>`: The unique session identifier returned during assignment (e.g., `tpu-v5e1-s-kkb-...`).
 - **Cleanup**: Remove the session from the local state file upon successful 204 response.
+- **Pending API runtime record**: when `sessions.json` holds a pending API runtime record for the session name (section 1a), `stop -s <name>` first deletes that runtime with the Colab API and confirms with `runtimes.get` that it is gone:
+    - Confirmed: the record is removed and a `api_runtime_deleted` history event is logged. With no session record of that name, the command exits 0 with reason `api_runtime_deleted`.
+    - Not confirmed: the record is kept and the command exits 1 with reason `api_runtime_delete_failed`.
+    - No quota project: the record is kept and the command exits 1 with reason `quota_project_missing`.
 
 ### 4. Session Listing (`colab sessions`)
 - **API**: `GET https://colab.research.google.com/tun/m/assignments` (based on `colab-agent` implementation).
 - **Function**: Lists all active VM assignments for the user. This is useful for synchronizing local state with actual backend sessions.
+- **Pending API runtimes**: `sessions` also lists the pending API runtime records (section 1a) on stderr. With `--json`, the envelope's `pending_api_runtimes` array has one object per record with `name`, `api_runtime`, `accelerator`, `variant` and `machine_shape`. The field is omitted when there are no pending records.
 
 ### 5. Keep-Alive Protocol
 Colab can delete inactive VMs, so the CLI implements a background keep-alive mechanism. Colab does not expose a reclamation deadline, and this repository has not measured one.

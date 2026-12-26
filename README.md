@@ -278,7 +278,7 @@ adds:
 | `--debug` | Opt into verbose client and transport diagnostics; credentials are masked in every log line, and `colab.log` is readable only by its owner |
 | `sync [--git-aware]` | Gzip a file tree before transfer; optionally retain sparse Git identity and selected worktree status |
 | `usage` | Compute-unit balance, hourly consumption and eligible accelerators, also as `--json`; each job envelope records the balance at provision and release |
-| `job apply --allocator api` | Allocate the job's VM through the Colab API (`create_runtime`) instead of `/tun/m/assign`; needs a quota project (`GOOGLE_CLOUD_QUOTA_PROJECT` or `quota_project` in settings.json). See [docs/job/usage.md](docs/job/usage.md) |
+| `--allocator api` on `new`, `run`, `job apply` | Allocate the VM through the Colab API (`create_runtime`) instead of `/tun/m/assign`; needs a quota project (`GOOGLE_CLOUD_QUOTA_PROJECT` or `quota_project` in settings.json). See [docs/job/usage.md](docs/job/usage.md) and [docs/01_session_management.md](docs/01_session_management.md) |
 | `--assign-timeout SECONDS` on `new`, `run`, `job apply` | Read timeout of each VM allocation request (default 30 s), for accelerators that take longer to allocate |
 | `--no-keepalive` on `new`, `run`, `job apply` | Start no keep-alive daemon. Upstream states that Colab's backend now keeps runtimes alive based on kernel activity and active connections |
 | Chunked uploads | Move large files without the single-request failure mode |

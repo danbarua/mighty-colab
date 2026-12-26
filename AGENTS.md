@@ -28,7 +28,9 @@ can be installed on one machine, so always invoke `mighty-colab`.
   mode of its directory is not changed:
   - `token.json`: the OAuth refresh token, access token and client secret;
   - `sessions.json`: session records, with each runtime proxy token
-    (`state.StateStore`);
+    (`state.StateStore`). The file also holds pending API runtime records,
+    under keys prefixed `pending-api-runtime:`; `StateStore.get` and
+    `StateStore.list` do not return them;
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;
@@ -139,6 +141,14 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   everything after provision is keyed on the tunnel `endpoint` as for a
   tunnel allocation. `envelope.api_runtime` is recorded before the create
   request so a runtime with no recorded endpoint can still be deleted.
+- `new --allocator api` and `run --allocator api` allocate through the same
+  `ApiAllocator` (`commands/allocation.py`). Before the create request, the
+  runtime name is written to sessions.json as a pending API runtime record: a
+  `SessionState` with `api_runtime` set and an empty token, URL and endpoint.
+  The record is removed when the allocation succeeds, or when a failed
+  allocation's runtime is confirmed deleted. `stop -s <name>` deletes the
+  runtime of a record that remains, and `sessions` lists such records. The
+  session record of an API allocation stores `api_runtime`.
   Upstream removed its keep-alive pings on 2026-09-25
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,
