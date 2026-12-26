@@ -26,12 +26,24 @@ A record that remains names a runtime that may still exist; `stop -s <name>`
 deletes it and `sessions` lists it. While it remains, another `--allocator
 api` allocation for the same session name exits 1 with reason
 `pending_api_runtime_exists` and creates nothing.
+
+`new` and `run` hold the session's API allocation lock
+(`StateStore.api_allocation_lock`, through `holding_api_allocation_lock`)
+from before the pending record is written until the session record is
+written or the allocation has failed. `stop -s <name>` takes the same lock
+before it reads the records. While an allocation holds the lock, `stop`
+deletes no runtime and exits 1 with reason `allocation_in_progress`, and a
+second `new` or `run --allocator api` for the name exits 1 with the same
+reason before any request. A pending record with a free lock therefore
+belongs to a process that has exited.
 """
 
+import contextlib
 import uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
+import filelock
 import typer
 
 from colab_cli.client import (
@@ -87,6 +99,64 @@ def exit_if_reserved_session_name(command: str, name: str) -> None:
         )
     typer.echo(f"[colab] {message}", err=True)
     raise typer.Exit(1)
+
+
+# How long `new`, `run` and `stop` wait for a session's API allocation lock
+# before they report `allocation_in_progress`. `stop` holds the lock only
+# while it reads the session's records, so this wait lets a concurrent `stop`
+# finish. An allocation holds the lock for its whole create request and
+# keep-alive pre-flight, which is longer than this wait.
+API_ALLOCATION_LOCK_WAIT_SECONDS = 2.0
+
+
+def exit_allocation_in_progress(command: str, message: str, *, model=None, **fields) -> None:
+    """Emit reason `allocation_in_progress` with `message` and exit 1.
+    `model` and `fields` are the envelope model and extra envelope fields,
+    for example `StopEnvelope` and `session`."""
+    from colab_cli.common import build_envelope, emit_json, state
+
+    if state.json_output:
+        envelope = build_envelope(
+            "error", command, exit_code=1, reason="allocation_in_progress", message=message, **fields
+        )
+        emit_json(envelope, model=model)
+    typer.echo(f"[colab] {message}", err=True)
+    raise typer.Exit(1)
+
+
+@contextlib.contextmanager
+def holding_api_allocation_lock(
+    command: str, name: str, api_allocator: Optional[ApiAllocator]
+) -> Iterator[None]:
+    """Hold session `name`'s API allocation lock for the body of the `with`
+    block, which allocates the VM and writes the session record.
+
+    A tunnel allocation (`api_allocator` None) takes no lock. When another
+    process holds the lock for longer than `API_ALLOCATION_LOCK_WAIT_SECONDS`,
+    this exits 1 with reason `allocation_in_progress` before any request. The
+    lock is released on every exit from the block, including `typer.Exit`
+    and KeyboardInterrupt, because the MCP server runs commands in its own
+    long-lived process.
+    """
+    from colab_cli.common import state
+
+    if api_allocator is None:
+        yield
+        return
+    lock = state.store.api_allocation_lock(name)
+    try:
+        lock.acquire(timeout=API_ALLOCATION_LOCK_WAIT_SECONDS)
+    except filelock.Timeout:
+        exit_allocation_in_progress(
+            command,
+            f"another `new` or `run --allocator api` is allocating a runtime for "
+            f"session '{name}' (it holds {lock.lock_file}). Wait for that command "
+            f"to exit, or choose another session name.",
+        )
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def api_allocator_for(command: str, allocator: Allocator) -> Optional[ApiAllocator]:

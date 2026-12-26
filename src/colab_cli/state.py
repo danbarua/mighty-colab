@@ -13,14 +13,17 @@
 # limitations under the License.
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
+from enum import Enum
 from typing import Dict, Optional, Tuple, Iterator, IO
 
 import filelock
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from colab_cli.private_files import (
     default_config_dir,
@@ -96,6 +99,17 @@ def _is_pending_entry(key: str, record: SessionState) -> bool:
     return key.startswith(PENDING_API_RUNTIME_PREFIX) and record.is_pending_api_runtime
 
 
+class RecordRemoval(str, Enum):
+    """The outcome of removing a sessions.json record that the caller read
+    earlier."""
+
+    REMOVED = "removed"
+    # No such record: another command removed it after the caller read it.
+    ABSENT = "absent"
+    # The record changed after the caller read it, and was kept.
+    REPLACED = "replaced"
+
+
 class PendingApiRuntimeExists(Exception):
     """The sessions.json key of session `name`'s pending API runtime record
     is taken, so no runtime is created for `name`.
@@ -135,6 +149,35 @@ class Settings(BaseModel):
     quota_project: Optional[str] = None
 
 
+def _fsync_directory(directory: str) -> None:
+    """Flush a rename in `directory` to disk, so the new store contents
+    survive a power loss. POSIX only: Windows cannot open a directory for
+    fsync. A failure is logged as a WARNING and not raised, because the new
+    contents are already in place."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        _logger.warning("could not fsync directory %s after a rename in it: %s", directory, error)
+
+
+def _describe_parse_error(error: Exception) -> str:
+    """A description of why a store file could not be parsed. A pydantic
+    error is reduced to the field locations, because its message includes
+    the field values, which can be proxy tokens."""
+    if isinstance(error, json.JSONDecodeError):
+        return f"JSONDecodeError: {error.msg} at line {error.lineno} column {error.colno}"
+    if isinstance(error, ValidationError):
+        fields = ", ".join(".".join(str(part) for part in e["loc"]) for e in error.errors())
+        return f"ValidationError in the fields {fields}"
+    return f"{type(error).__name__}: {error}"
+
+
 class _LockedFileStore:
     def __init__(self, path: str):
         self.path = path
@@ -163,11 +206,37 @@ class _LockedFileStore:
         restrict_file_mode(self.path)
 
     def _write_data(self, f: IO, data: str):
-        f.seek(0)
-        f.truncate()
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+        """Replace the store file's contents with `data` in one rename.
+
+        `data` is written to a temporary file in the store file's directory,
+        created with mode 0600, then flushed and fsynced. `os.replace` then
+        renames it over the store file. A failure before the rename, such as
+        a full disk, keeps the previous contents and deletes the temporary
+        file. A reader therefore sees either the previous contents or `data`,
+        never a partial file.
+
+        `f`, the handle opened by `_lock_exclusive`, is closed before the
+        rename, because Windows cannot replace an open file. The caller must
+        not use `f` afterwards. A symlinked store file keeps its symlink: the
+        rename replaces the file that the symlink points to.
+        """
+        target = os.path.realpath(self.path)
+        directory = os.path.dirname(target)
+        fd, temp_path = tempfile.mkstemp(
+            dir=directory, prefix=f".{os.path.basename(target)}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            f.close()
+            os.replace(temp_path, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
+            raise
+        _fsync_directory(directory)
 
     @contextlib.contextmanager
     def _lock_shared(self) -> Iterator[Optional[IO]]:
@@ -225,7 +294,12 @@ class StateStore(_LockedFileStore):
                 return {}
             data = json.loads(content)
             return {k: SessionState(**v) for k, v in data.items()}
-        except Exception:
+        except Exception as error:
+            _logger.warning(
+                "could not parse %s (%s); it is read as having no records, and "
+                "the next write replaces it",
+                self.path, _describe_parse_error(error),
+            )
             return {}
 
     def _save_raw(self, f, sessions: Dict[str, SessionState]):
@@ -267,12 +341,71 @@ class StateStore(_LockedFileStore):
                 return None
             return found
 
-    def remove(self, name: str):
+    def remove(self, name: str, *, endpoint: Optional[str] = None) -> RecordRemoval:
+        """Remove the session record `name`. A pending API runtime record is
+        never removed here; see `remove_pending_api_runtime`.
+
+        With `endpoint`, the record is removed only if it still has that
+        endpoint. A record with another endpoint was written after the caller
+        read it, for example by a `new -s <name>` that finished while `stop`
+        released the previous VM, and is kept, with a WARNING.
+        """
         with self._lock_exclusive() as f:
             sessions = self._load_raw(f)
-            if name in sessions:
-                del sessions[name]
-                self._save_raw(f, sessions)
+            found = sessions.get(name)
+            if found is None or _is_pending_entry(name, found):
+                return RecordRemoval.ABSENT
+            if endpoint is not None and found.endpoint != endpoint:
+                _logger.warning(
+                    "kept the session record %r: it has endpoint %s, not %s",
+                    name, found.endpoint, endpoint,
+                )
+                return RecordRemoval.REPLACED
+            del sessions[name]
+            self._save_raw(f, sessions)
+            return RecordRemoval.REMOVED
+
+    def session_and_pending(
+        self, name: str
+    ) -> Tuple[Optional[SessionState], Optional[SessionState]]:
+        """Session `name`'s session record and pending API runtime record,
+        from one read of the file. Either is None when absent.
+
+        Separate `get` and `get_pending_api_runtime` calls read the file
+        twice. The write in `add` that replaces the pending record with the
+        session record can then fall between the reads, and both return None.
+        """
+        with self._lock_shared() as f:
+            if f is None:
+                return None, None
+            sessions = self._load_raw(f)
+        key = _pending_key(name)
+        session = sessions.get(name)
+        pending = sessions.get(key)
+        return (
+            None if session is None or _is_pending_entry(name, session) else session,
+            pending if pending is not None and _is_pending_entry(key, pending) else None,
+        )
+
+    def api_allocation_lock(self, name: str) -> filelock.FileLock:
+        """The lock for allocating session `name` through the Colab API.
+
+        `new` and `run` with `--allocator api` hold the lock from before the
+        pending API runtime record is written until the session record is
+        written or the allocation has failed. `stop -s <name>` takes the lock
+        before it reads the records, so it does not delete a runtime whose
+        create request is still in progress.
+
+        The lock file is in the `api-allocation-locks` directory next to the
+        store file. Its name is the SHA-256 of the session name, so every
+        session name gives a valid file name. The operating system releases
+        the lock when the holding process exits.
+        """
+        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+        path = os.path.join(
+            os.path.dirname(self.path), "api-allocation-locks", f"{digest}.lock"
+        )
+        return filelock.FileLock(path, is_singleton=False)
 
     def list(self) -> Dict[str, SessionState]:
         """Session records by name, without pending API runtime records."""
@@ -305,29 +438,30 @@ class StateStore(_LockedFileStore):
                 return None
             return found
 
-    def remove_pending_api_runtime(self, name: str, api_runtime: str) -> bool:
+    def remove_pending_api_runtime(self, name: str, api_runtime: str) -> RecordRemoval:
         """Remove session `name`'s pending API runtime record if it still
-        names `api_runtime`. Returns whether the record was removed.
+        names `api_runtime`.
 
         A record that names another runtime was written after the caller read
         it, for example by a later `new -s <name> --allocator api`, and is
-        kept, with a WARNING.
+        kept, with a WARNING. No record (ABSENT) means another command
+        removed it, or `add` replaced it with the session record.
         """
         key = _pending_key(name)
         with self._lock_exclusive() as f:
             sessions = self._load_raw(f)
             found = sessions.get(key)
             if found is None or not _is_pending_entry(key, found):
-                return False
+                return RecordRemoval.ABSENT
             if found.api_runtime != api_runtime:
                 _logger.warning(
                     "kept the pending API runtime record of session %r: it names %s, not %s",
                     name, found.api_runtime, api_runtime,
                 )
-                return False
+                return RecordRemoval.REPLACED
             del sessions[key]
             self._save_raw(f, sessions)
-            return True
+            return RecordRemoval.REMOVED
 
     def list_pending_api_runtimes(self) -> Dict[str, SessionState]:
         """Pending API runtime records by session name."""

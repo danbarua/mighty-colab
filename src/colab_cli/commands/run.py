@@ -73,6 +73,7 @@ from colab_cli.commands.allocation import (
     allocate_vm,
     api_allocator_for,
     exit_if_reserved_session_name,
+    holding_api_allocation_lock,
     release_after_failed_preflight,
 )
 from colab_cli.commands.options import (
@@ -393,75 +394,76 @@ def run_command(
     api_allocator = api_allocator_for("run", allocator)
 
     typer.echo(f"[colab] Creating session '{name}'...", err=True)
-    vm = allocate_vm(
-        command="run",
-        name=name,
-        variant=variant,
-        accelerator=accelerator,
-        shape=shape,
-        assign_timeout=assign_timeout,
-        api_allocator=api_allocator,
-        failure_reason="assign_failed",
-    )
-    token, url, endpoint = vm.token, vm.url, vm.endpoint
-
-    s = SessionState(
-        name=name,
-        token=token,
-        url=url,
-        endpoint=endpoint,
-        variant=variant.value,
-        accelerator=accelerator.value,
-        machine_shape=vm.machine_shape,
-        api_runtime=vm.api_runtime,
-    )
-
-    if no_keepalive:
-        # With `--no-keepalive`, `run` sends no pre-flight ping and starts no daemon.
-        s.keep_alive_disabled = True
-        state.store.add(s)
-    else:
-        # Pre-flight keep-alive: same scope-detection dance as `colab new` so a
-        # missing OAuth scope doesn't leak a billable assignment.
-        try:
-            state.client.keep_alive_assignment(endpoint)
-        except ColabRequestError as e:
-            if get_status_code(e) == 403 and _is_scope_error(e):
-                if state.json_output:
-                    emit_json(
-                        build_envelope(
-                            "error",
-                            "run",
-                            exit_code=1,
-                            reason="auth_scope_missing",
-                            http_status=403,
-                        )
-                    )
-                typer.echo(
-                    "[colab] Keep-alive pre-flight failed: your credentials "
-                    "are missing an OAuth scope required by Colab.\n",
-                    err=True,
-                )
-                typer.echo(_scope_remediation_message(state.auth_provider), err=True)
-                release_after_failed_preflight(name, vm)
-                raise typer.Exit(code=1)
-            # Other failures: don't block — the daemon will retry.
-            _record_keep_alive_failure(s)
-        else:
-            # `else`, not just falling through past `except` -- must only run
-            # when the ping genuinely succeeded, not on a tolerated failure.
-            _record_keep_alive_success(s)
-
-        # AGENTS.md item 17: persist BEFORE spawning the daemon so the daemon's
-        # initial state.store.get(name) doesn't race the parent.
-        state.store.add(s)
-        s.keep_alive_pid = spawn_keep_alive(
-            endpoint,
-            name,
-            auth_provider=state.auth_provider,
-            config_path=state.config_path,
+    with holding_api_allocation_lock("run", name, api_allocator):
+        vm = allocate_vm(
+            command="run",
+            name=name,
+            variant=variant,
+            accelerator=accelerator,
+            shape=shape,
+            assign_timeout=assign_timeout,
+            api_allocator=api_allocator,
+            failure_reason="assign_failed",
         )
-        state.store.add(s)
+        token, url, endpoint = vm.token, vm.url, vm.endpoint
+
+        s = SessionState(
+            name=name,
+            token=token,
+            url=url,
+            endpoint=endpoint,
+            variant=variant.value,
+            accelerator=accelerator.value,
+            machine_shape=vm.machine_shape,
+            api_runtime=vm.api_runtime,
+        )
+
+        if no_keepalive:
+            # With `--no-keepalive`, `run` sends no pre-flight ping and starts no daemon.
+            s.keep_alive_disabled = True
+            state.store.add(s)
+        else:
+            # Pre-flight keep-alive: same scope-detection dance as `colab new` so a
+            # missing OAuth scope doesn't leak a billable assignment.
+            try:
+                state.client.keep_alive_assignment(endpoint)
+            except ColabRequestError as e:
+                if get_status_code(e) == 403 and _is_scope_error(e):
+                    if state.json_output:
+                        emit_json(
+                            build_envelope(
+                                "error",
+                                "run",
+                                exit_code=1,
+                                reason="auth_scope_missing",
+                                http_status=403,
+                            )
+                        )
+                    typer.echo(
+                        "[colab] Keep-alive pre-flight failed: your credentials "
+                        "are missing an OAuth scope required by Colab.\n",
+                        err=True,
+                    )
+                    typer.echo(_scope_remediation_message(state.auth_provider), err=True)
+                    release_after_failed_preflight(name, vm)
+                    raise typer.Exit(code=1)
+                # Other failures: don't block — the daemon will retry.
+                _record_keep_alive_failure(s)
+            else:
+                # `else`, not just falling through past `except` -- must only run
+                # when the ping genuinely succeeded, not on a tolerated failure.
+                _record_keep_alive_success(s)
+
+            # AGENTS.md item 17: persist BEFORE spawning the daemon so the daemon's
+            # initial state.store.get(name) doesn't race the parent.
+            state.store.add(s)
+            s.keep_alive_pid = spawn_keep_alive(
+                endpoint,
+                name,
+                auth_provider=state.auth_provider,
+                config_path=state.config_path,
+            )
+            state.store.add(s)
 
     state.history.log_event(
         name,

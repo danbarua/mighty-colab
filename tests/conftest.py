@@ -98,6 +98,14 @@ def mock_common_state(mocker, tmp_path):
     # real answer for a file with no pending records.
     mock_state.store.get_pending_api_runtime.return_value = None
     mock_state.store.list_pending_api_runtimes.return_value = {}
+    # `stop` reads both records with one `session_and_pending` call. Derive
+    # it from the `get` and `get_pending_api_runtime` mocks, so a test that
+    # sets either one still controls what `stop` reads.
+    store = mock_state.store
+    store.session_and_pending.side_effect = lambda name: (
+        store.get(name),
+        store.get_pending_api_runtime(name),
+    )
     mock_state.client = MagicMock()
     mock_state.history = MagicMock()
 

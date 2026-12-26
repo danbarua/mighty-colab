@@ -114,7 +114,7 @@ anything GPU-specific.
 
 ## Behavior
 
-1. **Allocate**: Creates a fresh session (mirrors `colab new` end-to-end: `assign` → keep-alive pre-flight → spawn keep-alive daemon → persist `SessionState`). With `--no-keepalive` there is no pre-flight and no daemon, and the session records `keep_alive_disabled`. Session name defaults to `run-<6 hex>`. With `--allocator api` the VM is allocated through the Colab API, and the kernel websocket gets up to 60 s to open.
+1. **Allocate**: Creates a fresh session (mirrors `colab new` end-to-end: `assign` → keep-alive pre-flight → spawn keep-alive daemon → persist `SessionState`). With `--no-keepalive` there is no pre-flight and no daemon, and the session records `keep_alive_disabled`. Session name defaults to `run-<6 hex>`. With `--allocator api` the VM is allocated through the Colab API, and the kernel websocket gets up to 60 s to open. While another `new` or `run --allocator api` is allocating the same session name, `run` exits 1 with reason `allocation_in_progress` before any request.
 2. **Execute**: Reads the script file. Prepends a deterministic prelude (`_build_script_prelude()`, `commands/execution.py` -- shared with `exec -f`, see `docs/02_execution_and_interactive.md`) that re-sets `sys.argv`, `__name__`, and `__file__` so the script body sees the same execution context as `python script.py arg1 arg2`:
    ```python
    import sys

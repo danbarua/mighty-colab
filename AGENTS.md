@@ -30,7 +30,15 @@ can be installed on one machine, so always invoke `mighty-colab`.
   - `sessions.json`: session records, with each runtime proxy token
     (`state.StateStore`). The file also holds pending API runtime records,
     under keys prefixed `pending-api-runtime:`; `StateStore.get` and
-    `StateStore.list` do not return them;
+    `StateStore.list` do not return them. `StateStore` and `SettingsStore`
+    write a temporary 0600 file in the same directory and rename it over
+    the original (`_LockedFileStore._write_data`), so a failed write keeps
+    the previous contents. An unparsable file is read as having no
+    records, with a WARNING, and the next write replaces it;
+  - `api-allocation-locks/<sha256 of the session name>.lock`: the lock that
+    `new` and `run --allocator api` hold while they allocate a session, and
+    that `stop` takes while it reads the session's records
+    (`StateStore.api_allocation_lock`);
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;
@@ -158,6 +166,12 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
     keeps a record that names another one.
   - A record is pending only when its key has the prefix and it has no
     endpoint. `new`, `run` and `adopt` refuse session names with the prefix.
+  - The allocation holds `StateStore.api_allocation_lock(name)` from before
+    the pending record is written until the session record has the
+    keep-alive PID (`allocation.holding_api_allocation_lock`). While it is
+    held, `stop` deletes no runtime and exits 1 with reason
+    `allocation_in_progress`, so a pending record with a free lock belongs
+    to a process that has exited. Tunnel allocations take no lock.
   - `stop -s <name>` deletes the runtime of a record that remains, and
     `sessions` lists such records.
 - The session record of an API allocation (`new`, `run` or `job apply`)
