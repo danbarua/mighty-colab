@@ -22,12 +22,21 @@ Live CPU probe on 2026-12-22, with a runtime created through the REST API and th
 
 Live `job apply --allocator api --no-keepalive` on CPU, two runs:
 
-- One run: the runtime was created and its endpoint matched. Verify then failed with `RuntimeError: Connection was lost` (`retry_same`): the kernel websocket connected 39 s after the kernel was created, past verify's wait. The VM was released. The cause is not established.
+- One run: the runtime was created and its endpoint matched. Verify then failed with `RuntimeError: Connection was lost` (`retry_same`), and the VM was released. The kernel was created at 12:57:20.9 UTC and its websocket opened at 12:57:59.5, 38.5 s later. The vendored kernel client waits 10 s for the websocket to open (`REQUEST_TIMEOUT`), then sends the verify code, which raises `Connection was lost`. Verify's own 180 s limit (`VERIFY_TIMEOUT`) was not reached. Why the websocket took 38.5 s to open is not established (issue #102).
 - One run: the workload succeeded, `runner.log` was copied, and the VM was released.
 
 The same plan through the tunnel succeeded once. A separate probe on a new API runtime ran a kernel execute in 1.6 to 2.8 s with either token, so the token does not explain the slow websocket.
 
-Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`, and whether a runtime deleted before its create finished appears later. The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`. GPU allocation through `--allocator api` has not been run under `job apply`. The L4 that `create_runtime` allocated on 2026-12-22 was created through Google's hosted MCP server, not this code.
+Live `job apply --allocator api` with L4 and A100, from 2026-12-22 14:01 to 2026-12-24 04:21 UTC: 11 jobs from one external training driver, recorded in their job envelopes and `colab.log`. The training ran in cycles with a 6 h `wall_clock` budget and resumed from checkpoints between cycles.
+
+- **A100:** one request failed with `FAILED_PRECONDITION`, ErrorInfo reason `NO_RUNTIMES` (`retry_different`, issue #101). The provision attempt recorded `api_runtime_deleted: true`.
+- **L4:** all 10 requests were granted.
+- **Past the proxy-token lifetime:** six L4 jobs stayed in phase `run` for 6.03 to 6.04 h, the length of their `wall_clock` budget, and five of them recorded offload `ok`. In the first of them, the supervisor copied the VM's `runner.log` 86 min after the VM was granted. The `runner.log` it copied included a line written 1.5 min earlier, so the supervisor read the VM after the runtime's first 1 h proxy token had expired.
+- **Lost assignment:** one of the six ended with "the assignment is gone from the server" at the end of its run.
+- **Verify failures:** two L4 jobs failed in verify with `Connection was lost`, as in the CPU run above. Their websockets opened 16.6 s and 14.9 s after the kernel was created, both past the 10 s wait.
+- **Regions:** all three verify failures, the CPU one included, were on VMs in Asian regions (`ass1a1`, `ase1b1`, `ase1b1`). Seven API-created VMs in Asian regions passed verify, and so did both API-created VMs in US regions (`usw4b2`, `usw4a1`).
+
+Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`, and whether a runtime deleted before its create finished appears later. The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`.
 
 ### 2026-10-06: An envelope with fields this CLI does not define is readable
 
