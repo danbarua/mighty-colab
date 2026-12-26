@@ -196,3 +196,106 @@ def test_colab_runtime_stdin_logging():
     mock_history.log_event.assert_any_call(
         "test-s", "input_reply", {"value": "user input"}
     )
+
+
+def _kernel_client_whose_websocket(opened: bool):
+    mock_kc = MagicMock()
+    mock_kc._manager.client.channels_running = opened
+    return mock_kc
+
+
+def test_connect_timeout_is_passed_to_the_websocket_client():
+    with patch.object(jupyter_kernel_client, "KernelClient") as mock_kc_cls:
+        ColabRuntime("http://url", "token123", connect_timeout=60.0).kernel_client
+
+    assert mock_kc_cls.call_args.kwargs["client_kwargs"]["timeout"] == 60.0
+
+
+def test_execute_code_raises_websocket_not_open_when_the_websocket_never_opened(caplog):
+    from colab_cli.runtime import KernelWebSocketNotOpen
+
+    mock_kc = _kernel_client_whose_websocket(opened=False)
+    with patch.object(jupyter_kernel_client, "KernelClient", return_value=mock_kc):
+        runtime = ColabRuntime("http://url", "token123", connect_timeout=60.0)
+        with caplog.at_level("WARNING"):
+            try:
+                runtime.execute_code("print(1)")
+            except KernelWebSocketNotOpen as error:
+                raised = error
+            else:
+                raised = None
+
+    assert raised is not None
+    assert raised.wait_seconds == 60.0
+    assert "did not open within 60 s" in str(raised)
+    mock_kc.execute.assert_not_called()
+    assert any("did not open within 60 s" in r.getMessage() for r in caplog.records)
+
+
+def test_websocket_not_open_names_the_vendored_default_wait_without_a_connect_timeout():
+    from colab_cli._vendor.jupyter_kernel_client.constants import REQUEST_TIMEOUT
+    from colab_cli.runtime import KernelWebSocketNotOpen
+
+    mock_kc = _kernel_client_whose_websocket(opened=False)
+    with patch.object(jupyter_kernel_client, "KernelClient", return_value=mock_kc):
+        runtime = ColabRuntime("http://url", "token123")
+        try:
+            runtime.execute_code("print(1)")
+        except KernelWebSocketNotOpen as error:
+            assert error.wait_seconds == REQUEST_TIMEOUT
+        else:
+            raise AssertionError("KernelWebSocketNotOpen was not raised")
+
+
+def test_execute_code_runs_when_the_websocket_opened_after_the_connect_wait():
+    mock_kc = _kernel_client_whose_websocket(opened=False)
+    mock_kc.execute.return_value = {"outputs": [{"text": "1\n"}]}
+    with patch.object(jupyter_kernel_client, "KernelClient", return_value=mock_kc):
+        runtime = ColabRuntime("http://url", "token123", connect_timeout=60.0)
+        runtime.kernel_client
+        mock_kc._manager.client.channels_running = True
+
+        assert runtime.execute_code("print(1)") == [{"text": "1\n"}]
+
+
+def test_a_websocket_that_opened_and_then_closed_is_left_to_the_kernel_client():
+    """A connection that opened at start and closed later is a lost
+    connection; the vendored client reports it as `Connection was lost`."""
+    mock_kc = _kernel_client_whose_websocket(opened=True)
+    mock_kc.execute.side_effect = RuntimeError("Connection was lost.")
+    with patch.object(jupyter_kernel_client, "KernelClient", return_value=mock_kc):
+        runtime = ColabRuntime("http://url", "token123")
+        runtime.kernel_client
+        mock_kc._manager.client.channels_running = False
+
+        try:
+            runtime.execute_code("print(1)")
+        except RuntimeError as error:
+            assert str(error) == "Connection was lost."
+        else:
+            raise AssertionError("RuntimeError was not raised")
+
+
+def test_the_vendored_manager_gives_the_connect_timeout_to_the_websocket_client():
+    """ColabRuntime passes `timeout` in `client_kwargs`; the vendored
+    KernelHttpManager must forward it to KernelWebSocketClient, whose
+    `timeout` is the websocket connect wait. The kernel model is set
+    directly so no HTTP request is made."""
+    from colab_cli._vendor.jupyter_kernel_client.manager import KernelHttpManager
+
+    manager = KernelHttpManager(
+        server_url="http://127.0.0.1:9",
+        token="FAKE",
+        client_kwargs={
+            "subprotocol": jupyter_kernel_client.JupyterSubprotocol.DEFAULT,
+            "extra_params": {"colab-runtime-proxy-token": "FAKE"},
+            "timeout": 60.0,
+        },
+    )
+    manager._KernelHttpManager__kernel = {"id": "k1"}
+
+    client = manager.client
+
+    assert type(client).__name__ == "KernelWebSocketClient"
+    assert client.timeout == 60.0
+    assert client.channels_running is False

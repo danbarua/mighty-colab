@@ -20,6 +20,20 @@ from colab_cli._vendor import jupyter_kernel_client
 import requests
 
 
+class KernelWebSocketNotOpen(TimeoutError):
+    """The kernel websocket did not open within the client's connect wait.
+
+    The vendored kernel client waits `wait_seconds` for the websocket and
+    then starts its channels whether or not the websocket opened. Without
+    this check, the next execute fails with `Connection was lost.`, which
+    reads as a connection that opened and then dropped.
+    """
+
+    def __init__(self, wait_seconds: float):
+        self.wait_seconds = wait_seconds
+        super().__init__(f"the kernel websocket did not open within {wait_seconds:g} s")
+
+
 class ColabRuntime:
     def __init__(
         self,
@@ -31,7 +45,15 @@ class ColabRuntime:
         session_id: Optional[str] = None,
         on_kernel_started: Optional[Callable[[str], None]] = None,
         on_session_started: Optional[Callable[[str], None]] = None,
+        connect_timeout: Optional[float] = None,
     ):
+        # connect_timeout: seconds the kernel client waits for the websocket
+        # to open. None uses the vendored client's REQUEST_TIMEOUT (10 s by
+        # default).
+        self.connect_timeout = connect_timeout
+        # Whether the websocket was open when the channels started; None
+        # until the kernel client has started.
+        self._websocket_opened_at_start: Optional[bool] = None
         self.url = url
         self.token = token
         self.session_name = session_name
@@ -104,6 +126,10 @@ class ColabRuntime:
                     if self.session_id:
                         # WSSession (Session) expects 'session' for the ID
                         client_kwargs["session"] = self.session_id
+                    if self.connect_timeout is not None:
+                        # KernelWebSocketClient's `timeout` is its websocket
+                        # connect wait (and the join wait when it stops).
+                        client_kwargs["timeout"] = self.connect_timeout
 
                     # `colab_cli._vendor.jupyter_kernel_client` is a vendored
                     # copy of googlecolab's fork (see VENDOR.md) -- it always
@@ -125,6 +151,16 @@ class ColabRuntime:
 
                     self._kernel_client.start()
                     self._apply_ws_hook()
+                    self._websocket_opened_at_start = bool(
+                        self._kernel_client._manager.client.channels_running
+                    )
+                    if not self._websocket_opened_at_start:
+                        logging.warning(
+                            "kernel %s: the kernel websocket did not open within %g s "
+                            "of starting the channels; an execute fails unless it "
+                            "opens before then",
+                            self._kernel_client.id, self._connect_wait(),
+                        )
 
                     # Capture IDs if we started fresh
                     if not self.kernel_id and self._kernel_client.id:
@@ -175,6 +211,23 @@ class ColabRuntime:
 
         return self._kernel_client
 
+    def _connect_wait(self) -> float:
+        if self.connect_timeout is not None:
+            return self.connect_timeout
+        from colab_cli._vendor.jupyter_kernel_client.constants import REQUEST_TIMEOUT
+
+        return REQUEST_TIMEOUT
+
+    def _require_open_websocket(self, kernel_client) -> None:
+        """Raise KernelWebSocketNotOpen when the websocket never opened.
+
+        A websocket that opened at start and closed later is left to the
+        kernel client, which reports it as `Connection was lost.`."""
+        if self._websocket_opened_at_start is False and not (
+            kernel_client._manager.client.channels_running
+        ):
+            raise KernelWebSocketNotOpen(self._connect_wait())
+
     def restart(
         self,
         timeout: Optional[float] = None,
@@ -223,6 +276,8 @@ class ColabRuntime:
 
         if allow_stdin:
             kwargs["stdin_hook"] = wrapped_stdin_hook
+
+        self._require_open_websocket(self.kernel_client)
 
         if output_hook:
             # If we have an output hook, we use execute_interactive and manage buffering ourselves
