@@ -945,11 +945,15 @@ def test_stop_deletes_nothing_while_an_api_allocation_holds_the_session_lock(
     assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-old"
 
 
-def test_stop_releases_a_live_session_but_deletes_no_runtime_while_an_api_allocation_holds_the_lock(
+def test_stop_releases_nothing_while_an_api_allocation_that_wrote_its_session_record_holds_the_lock(
     store, mock_common_state, monkeypatch, short_lock_wait
 ):
-    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s-live"))
-    store.add_pending_api_runtime("s", _pending())
+    # The allocation has written its session record and still holds the lock
+    # while it starts the keep-alive daemon. `stop` cannot tell that record
+    # from an older session of the same name, so it releases neither.
+    store.add(
+        SessionState(name="s", token="t", url="u", endpoint="m-s-new", api_runtime="runtimes/mc-new")
+    )
     api = FakeApi(store)
     _use_api(monkeypatch, api)
     mock_common_state.json_output = True
@@ -959,12 +963,12 @@ def test_stop_releases_a_live_session_but_deletes_no_runtime_while_an_api_alloca
 
     assert result.exit_code == 1
     envelope = _envelope(result)
-    assert envelope["reason"] == "allocation_in_progress"
-    assert "m-s-live" in envelope["message"]
-    mock_common_state.client.unassign.assert_called_once_with("m-s-live")
-    assert store.get("s") is None
+    assert (envelope["reason"], envelope["session"]) == ("allocation_in_progress", "s")
+    mock_common_state.client.unassign.assert_not_called()
+    kept = store.get("s")
+    assert kept is not None and (kept.endpoint, kept.api_runtime) == ("m-s-new", "runtimes/mc-new")
     assert api.deleted == []
-    assert store.get_pending_api_runtime("s").api_runtime == "runtimes/mc-old"
+    assert "no VM was released and no runtime was deleted" in envelope["message"]
 
 
 @pytest.mark.parametrize("command", ["new", "run"])
@@ -1143,6 +1147,20 @@ def test_session_and_pending_reads_both_records_of_a_name(tmp_path):
     live = SessionState(name="s", token="t", url="u", endpoint="m-s-live")
     store.add(live)
     assert store.session_and_pending("s") == (live, store.get_pending_api_runtime("s"))
+
+
+def test_a_symlinked_store_file_and_its_target_share_one_api_allocation_lock(tmp_path):
+    target_dir, link_dir = tmp_path / "target", tmp_path / "link"
+    target_dir.mkdir()
+    link_dir.mkdir()
+    (target_dir / "sessions.json").write_text("{}")
+    (link_dir / "sessions.json").symlink_to(target_dir / "sessions.json")
+    through_target = StateStore(str(target_dir / "sessions.json"))
+    through_link = StateStore(str(link_dir / "sessions.json"))
+
+    assert through_link.api_allocation_lock("s").lock_file == through_target.api_allocation_lock("s").lock_file
+    with _another_process_allocating(through_target):
+        assert _lock_is_held(through_link)
 
 
 def test_the_api_allocation_lock_file_is_next_to_the_store_and_named_by_a_hash_of_the_session(tmp_path):

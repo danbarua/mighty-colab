@@ -675,40 +675,28 @@ def stop(
     name = state.resolve_session(session, command="stop")
     # While a `new` or `run --allocator api` for `name` holds the API
     # allocation lock, its pending record names a runtime whose create request
-    # may not have been sent yet. Deleting that runtime now would let the
-    # create succeed after `stop` reported success. The records are read in
-    # one read while the lock is held; the lock is released before the slow
-    # teardown, so a concurrent `stop` waits only for the read.
+    # may not have been sent yet, and its session record may name the VM it
+    # has just allocated. `stop` cannot tell either record from an older one,
+    # so it releases nothing while an allocation holds the lock. When `stop`
+    # gets the lock, it reads both records in one read and releases the lock
+    # before the slow teardown, so a concurrent `stop` waits only for the read.
     lock = state.store.api_allocation_lock(name)
     try:
         lock.acquire(timeout=API_ALLOCATION_LOCK_WAIT_SECONDS)
     except filelock.Timeout:
-        allocating = True
-    else:
-        allocating = False
-    try:
-        s, pending = state.store.session_and_pending(name)
-    finally:
-        if not allocating:
-            lock.release()
-
-    if allocating:
-        # The live session of the same name is still released: the
-        # allocation in progress writes its own session record for `name`
-        # when it finishes, and `_release_session` keeps that record.
-        if s:
-            _release_session(name, s)
-        released = (
-            f" The previous VM of session '{name}' ({s.endpoint}) was released." if s else ""
-        )
         exit_allocation_in_progress(
             "stop",
             f"`new` or `run --allocator api` is allocating a runtime for session "
-            f"'{name}' (it holds {lock.lock_file}), so no runtime was deleted."
-            f"{released} Retry `stop -s {name}` after that command exits.",
+            f"'{name}' (it holds {lock.lock_file}), so nothing was stopped: no VM was "
+            f"released and no runtime was deleted. Retry `stop -s {name}` after that "
+            f"command exits.",
             model=StopEnvelope,
             session=name,
         )
+    try:
+        s, pending = state.store.session_and_pending(name)
+    finally:
+        lock.release()
 
     if not s and pending is None:
         # Idempotent by design: "not found" means the postcondition (no

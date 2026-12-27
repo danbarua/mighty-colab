@@ -33,7 +33,8 @@ api` allocation for the same session name exits 1 with reason
 from before the pending record is written until the session record is
 written or the allocation has failed. `stop -s <name>` takes the same lock
 before it reads the records. While an allocation holds the lock, `stop`
-deletes no runtime and exits 1 with reason `allocation_in_progress`, and a
+releases no VM, deletes no runtime and exits 1 with reason
+`allocation_in_progress`, and a
 second `new` or `run --allocator api` for the name exits 1 with the same
 reason before any request. A pending record with a free lock therefore
 belongs to a process that has exited. Colab can still be creating its
@@ -44,7 +45,7 @@ runtime; `stop` then exits 1 with reason `api_runtime_create_in_progress`
 import contextlib
 import uuid
 from dataclasses import dataclass
-from typing import Iterator, Optional
+from typing import Iterator, NoReturn, Optional
 
 import filelock
 import typer
@@ -112,7 +113,7 @@ def exit_if_reserved_session_name(command: str, name: str) -> None:
 API_ALLOCATION_LOCK_WAIT_SECONDS = 2.0
 
 
-def exit_allocation_in_progress(command: str, message: str, *, model=None, **fields) -> None:
+def exit_allocation_in_progress(command: str, message: str, *, model=None, **fields) -> NoReturn:
     """Emit reason `allocation_in_progress` with `message` and exit 1.
     `model` and `fields` are the envelope model and extra envelope fields,
     for example `StopEnvelope` and `session`."""

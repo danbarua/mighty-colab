@@ -38,7 +38,8 @@ can be installed on one machine, so always invoke `mighty-colab`.
   - `api-allocation-locks/<sha256 of the session name>.lock`: the lock that
     `new` and `run --allocator api` hold while they allocate a session, and
     that `stop` takes while it reads the session's records
-    (`StateStore.api_allocation_lock`);
+    (`StateStore.api_allocation_lock`). The directory is next to the file
+    that the `sessions.json` path resolves to;
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;
@@ -169,7 +170,7 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   - The allocation holds `StateStore.api_allocation_lock(name)` from before
     the pending record is written until the session record has the
     keep-alive PID (`allocation.holding_api_allocation_lock`). While it is
-    held, `stop` deletes no runtime and exits 1 with reason
+    held, `stop` releases no VM, deletes no runtime and exits 1 with reason
     `allocation_in_progress`, so a pending record with a free lock belongs
     to a process that has exited. Tunnel allocations take no lock.
   - While a create operation runs, `runtimes.get` returns 404 and a delete

@@ -397,13 +397,15 @@ class StateStore(_LockedFileStore):
         create request is still in progress.
 
         The lock file is in the `api-allocation-locks` directory next to the
-        store file. Its name is the SHA-256 of the session name, so every
-        session name gives a valid file name. The operating system releases
-        the lock when the holding process exits.
+        file that the store path resolves to. A symlinked store file and its
+        target therefore give the same lock file. The lock file's name is the
+        SHA-256 of the session name, so every session name gives a valid file
+        name. The operating system releases the lock when the holding process
+        exits.
         """
         digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
         path = os.path.join(
-            os.path.dirname(self.path), "api-allocation-locks", f"{digest}.lock"
+            os.path.dirname(os.path.realpath(self.path)), "api-allocation-locks", f"{digest}.lock"
         )
         return filelock.FileLock(path, is_singleton=False)
 
