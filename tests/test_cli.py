@@ -302,7 +302,7 @@ def test_cli_session_resolution(mock_store, mock_common_state):
 
     result = runner.invoke(app, ["stop"])
     assert result.exit_code == 0
-    mock_store.remove.assert_called_with("unique-session")
+    mock_store.remove.assert_called_with("unique-session", endpoint="e1")
 
 
 def test_cli_stop(mock_client, mock_store, mock_common_state):
@@ -319,7 +319,7 @@ def test_cli_stop(mock_client, mock_store, mock_common_state):
     assert result.exit_code == 0
 
     mock_client.unassign.assert_called_with("e1")
-    mock_store.remove.assert_called_with("s1")
+    mock_store.remove.assert_called_with("s1", endpoint="e1")
 
 
 def test_cli_stop_unassign_failure_warns_and_keeps_local_state(

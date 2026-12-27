@@ -2966,6 +2966,9 @@ def test_provision_with_an_api_allocator_records_the_runtime_before_the_create(t
     assert orch.env.allocator == "api"
     assert orch.env.endpoint == "m-s-api"
     assert orch.env.api_runtime == "runtimes/mc-test"
+    # The job's session record names the runtime, so later commands on the
+    # session use the API session's kernel websocket wait.
+    assert orch.session_state.api_runtime == "runtimes/mc-test"
 
 
 def test_an_api_create_error_is_recorded_with_its_retry_class(tmp_path):
@@ -2997,6 +3000,7 @@ def test_a_tunnel_allocation_leaves_the_allocator_fields_out_of_the_envelope(tmp
 
     dumped = json.loads(orch.env.model_dump_json())
     assert "allocator" not in dumped and "api_runtime" not in dumped
+    assert orch.session_state.api_runtime is None
 
 
 def test_provision_stores_a_listed_assignment_like_a_tunnel_assignment(tmp_path):

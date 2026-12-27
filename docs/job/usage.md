@@ -56,6 +56,8 @@ local record collection as a whole, and doesn't touch the VM.
 | `tunnel` (default) | `POST /tun/m/assign` on colab.research.google.com, the endpoint the Colab web UI uses | nothing beyond sign-in |
 | `api` | `POST /v1beta/runtimes` on colaboratory.googleapis.com (the Colab API's create_runtime) | a quota project |
 
+`new` and `run` accept the same `--allocator` option; `docs/01_session_management.md` (section 1a) describes how they record the runtime.
+
 The quota project is a Google Cloud project with `colaboratory.googleapis.com` enabled. Apply reads it from the `GOOGLE_CLOUD_QUOTA_PROJECT` environment variable, then from `"quota_project"` in `~/.config/colab-cli/settings.json`, and sends it as `x-goog-user-project`. Without one, apply fails before provisioning with reason `quota_project_missing`. `--async` passes `--allocator` to the detached apply.
 
 With `api`, provision does the following for each accelerator in `accelerator.prefer`:
@@ -63,7 +65,7 @@ With `api`, provision does the following for each accelerator in `accelerator.pr
 1. It looks up the matching runtime spec in `GET /v1beta/runtimespecs`. An accelerator the account is not eligible for fails that attempt with `retry_different` and lists the eligible specs, and nothing is created.
 2. It records the runtime name (`runtimes/mc-<id>`) in the envelope as `api_runtime`, then sends the create request and polls the returned operation for up to 300 s. A `DEADLINE_EXCEEDED` operation error repeats the same request (same `runtimeId` and `requestId`), which waits for the same runtime. If the repeat is answered `ALREADY_EXISTS`, the runtime the first request created is fetched with `runtimes.get`.
 3. It finds the runtime in the tunnel assignment listing by its proxy URL, which equals the runtime's `connectionInfo.url`, and records that assignment's `endpoint`. From here the job runs exactly as a tunnel allocation does: token refresh, keep-alive, `job status --poll` and release (`unassign`) all use the endpoint.
-4. If any step after the create request fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms it is gone. The failed attempt in `provision_attempts[]` records `api_runtime` and `api_runtime_deleted`; `api_runtime_deleted: false` means the runtime may still exist and be billing. If apply dies before the endpoint is recorded, `job status --poll`, `job destroy` and apply's own cleanup delete the runtime named in the envelope's `api_runtime`.
+4. If any step after the create request fails, the runtime is deleted, and a `runtimes.get` that returns 404 confirms it is gone. A runtime cannot be deleted while its create operation runs: `runtimes.get` returns 404 and a delete does nothing until the operation is done. The cleanup therefore waits up to 120 s for an unfinished create in `operations.list` before it deletes the runtime. The failed attempt in `provision_attempts[]` records `api_runtime` and `api_runtime_deleted`; `api_runtime_deleted: false` means the runtime may still exist and be billing. If apply dies before the endpoint is recorded, `job status --poll`, `job destroy` and apply's own cleanup delete the runtime named in the envelope's `api_runtime` and confirm the delete. They do not wait: while the runtime's create is unfinished, they delete nothing and record `cleanup: failed`, and a later `job destroy` deletes the runtime.
 
 Create errors keep their google.rpc status and `ErrorInfo` reason in `provision_attempts[].error`. Their retry classes:
 

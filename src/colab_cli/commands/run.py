@@ -39,12 +39,8 @@ import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import (
-    Accelerator,
     ColabRequestError,
     HIGH_MEM_ONLY_ACCELERATORS,
-    PostAssignmentResponse,
-    Shape,
-    response_body_if_json,
 )
 from colab_cli.commands.execution import (
     _build_env_prelude,
@@ -70,9 +66,21 @@ from colab_cli.commands.session import (
     resolve_runtime_options,
     spawn_keep_alive,
 )
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 from colab_cli.state import SessionState
-from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
+from colab_cli.colab_api import Allocator
+from colab_cli.commands.allocation import (
+    allocate_vm,
+    api_allocator_for,
+    exit_if_reserved_session_name,
+    holding_api_allocation_lock,
+    release_after_failed_preflight,
+)
+from colab_cli.commands.options import (
+    AllocatorOption,
+    AssignTimeoutOption,
+    DEFAULT_ASSIGN_TIMEOUT,
+)
 from colab_cli.utils import get_status_code, is_terminal_error
 
 
@@ -236,6 +244,7 @@ def run_command(
         ),
     ] = False,
     assign_timeout: AssignTimeoutOption = DEFAULT_ASSIGN_TIMEOUT,
+    allocator: AllocatorOption = Allocator.TUNNEL,
     keep: Annotated[
         bool,
         typer.Option(
@@ -370,6 +379,7 @@ def run_command(
             )
 
     name = session or f"run-{uuid.uuid4().hex[:6]}"
+    exit_if_reserved_session_name("run", name)
     variant, accelerator, shape = resolve_runtime_options(
         gpu, tpu, high_mem=high_mem
     )
@@ -381,143 +391,79 @@ def run_command(
             err=True,
         )
 
+    api_allocator = api_allocator_for("run", allocator)
+
     typer.echo(f"[colab] Creating session '{name}'...", err=True)
-    try:
-        res = state.client.assign(
-            uuid.uuid4(),
+    with holding_api_allocation_lock("run", name, api_allocator):
+        vm = allocate_vm(
+            command="run",
+            name=name,
             variant=variant,
             accelerator=accelerator,
             shape=shape,
-            read_timeout=assign_timeout,
+            assign_timeout=assign_timeout,
+            api_allocator=api_allocator,
+            failure_reason="assign_failed",
         )
-    except Exception as e:
-        # Mirror `colab new`'s friendly accelerator-quota message -- and,
-        # like `new`, give --json callers a JSON body for it and for any
-        # other assign failure, instead of a bare traceback (non-json
-        # behavior is untouched by this). Also mirrors `new`'s history
-        # logging: assign failure previously left no trace here either.
-        state.history.log_event(
-            name,
-            "assign_error",
-            {
-                "status_code": get_status_code(e),
-                "error_type": type(e).__name__,
-                "error": str(e)[:500],
-                "response_body": response_body_if_json(e),
-                "variant": variant.value,
-                "accelerator": accelerator.value,
-                "assign_timeout": assign_timeout,
-            },
+        token, url, endpoint = vm.token, vm.url, vm.endpoint
+
+        s = SessionState(
+            name=name,
+            token=token,
+            url=url,
+            endpoint=endpoint,
+            variant=variant.value,
+            accelerator=accelerator.value,
+            machine_shape=vm.machine_shape,
+            api_runtime=vm.api_runtime,
         )
-        if (
-            isinstance(e, ColabRequestError)
-            and get_status_code(e) == 400
-            and accelerator != Accelerator.NONE
-        ):
-            if state.json_output:
-                emit_json(
-                    build_envelope(
-                        "error",
-                        "run",
-                        exit_code=1,
-                        reason="accelerator_rejected",
-                        http_status=400,
-                    )
-                )
-            typer.echo(
-                f"[colab] Backend rejected accelerator '{accelerator.value}'. "
-                "You may not have quota or entitlement for this accelerator on "
-                "your account. Try a different one (e.g. --gpu T4) or omit "
-                "--gpu/--tpu for a CPU runtime.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-        if state.json_output:
-            emit_json(
-                build_envelope(
-                    "error",
-                    "run",
-                    exit_code=1,
-                    reason="assign_failed",
-                    http_status=get_status_code(e),
-                )
-            )
-        raise
 
-    if isinstance(res, PostAssignmentResponse):
-        token = res.runtime_proxy_info.token
-        url = res.runtime_proxy_info.url
-        endpoint = res.endpoint
-    else:
-        token = (
-            res.runtime_proxy_info.token
-            if hasattr(res, "runtime_proxy_info")
-            else getattr(res, "runtime_proxy_token", "")
-        )
-        url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
-        endpoint = res.endpoint
-
-    s = SessionState(
-        name=name,
-        token=token,
-        url=url,
-        endpoint=endpoint,
-        variant=variant.value,
-        accelerator=accelerator.value,
-        machine_shape=(
-            Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
-        ),
-    )
-
-    if no_keepalive:
-        # With `--no-keepalive`, `run` sends no pre-flight ping and starts no daemon.
-        s.keep_alive_disabled = True
-        state.store.add(s)
-    else:
-        # Pre-flight keep-alive: same scope-detection dance as `colab new` so a
-        # missing OAuth scope doesn't leak a billable assignment.
-        try:
-            state.client.keep_alive_assignment(endpoint)
-        except ColabRequestError as e:
-            if get_status_code(e) == 403 and _is_scope_error(e):
-                if state.json_output:
-                    emit_json(
-                        build_envelope(
-                            "error",
-                            "run",
-                            exit_code=1,
-                            reason="auth_scope_missing",
-                            http_status=403,
-                        )
-                    )
-                typer.echo(
-                    "[colab] Keep-alive pre-flight failed: your credentials "
-                    "are missing an OAuth scope required by Colab.\n",
-                    err=True,
-                )
-                typer.echo(_scope_remediation_message(state.auth_provider), err=True)
-                try:
-                    state.client.unassign(endpoint)
-                except Exception:
-                    pass
-                raise typer.Exit(code=1)
-            # Other failures: don't block — the daemon will retry.
-            _record_keep_alive_failure(s)
+        if no_keepalive:
+            # With `--no-keepalive`, `run` sends no pre-flight ping and starts no daemon.
+            s.keep_alive_disabled = True
+            state.store.add(s)
         else:
-            # `else`, not just falling through past `except` -- must only run
-            # when the ping genuinely succeeded, not on a tolerated failure.
-            _record_keep_alive_success(s)
+            # Pre-flight keep-alive: same scope-detection dance as `colab new` so a
+            # missing OAuth scope doesn't leak a billable assignment.
+            try:
+                state.client.keep_alive_assignment(endpoint)
+            except ColabRequestError as e:
+                if get_status_code(e) == 403 and _is_scope_error(e):
+                    if state.json_output:
+                        emit_json(
+                            build_envelope(
+                                "error",
+                                "run",
+                                exit_code=1,
+                                reason="auth_scope_missing",
+                                http_status=403,
+                            )
+                        )
+                    typer.echo(
+                        "[colab] Keep-alive pre-flight failed: your credentials "
+                        "are missing an OAuth scope required by Colab.\n",
+                        err=True,
+                    )
+                    typer.echo(_scope_remediation_message(state.auth_provider), err=True)
+                    release_after_failed_preflight(name, vm)
+                    raise typer.Exit(code=1)
+                # Other failures: don't block — the daemon will retry.
+                _record_keep_alive_failure(s)
+            else:
+                # `else`, not just falling through past `except` -- must only run
+                # when the ping genuinely succeeded, not on a tolerated failure.
+                _record_keep_alive_success(s)
 
-        # AGENTS.md item 17: persist BEFORE spawning the daemon so the daemon's
-        # initial state.store.get(name) doesn't race the parent.
-        state.store.add(s)
-        s.keep_alive_pid = spawn_keep_alive(
-            endpoint,
-            name,
-            auth_provider=state.auth_provider,
-            config_path=state.config_path,
-        )
-        state.store.add(s)
+            # AGENTS.md item 17: persist BEFORE spawning the daemon so the daemon's
+            # initial state.store.get(name) doesn't race the parent.
+            state.store.add(s)
+            s.keep_alive_pid = spawn_keep_alive(
+                endpoint,
+                name,
+                auth_provider=state.auth_provider,
+                config_path=state.config_path,
+            )
+            state.store.add(s)
 
     state.history.log_event(
         name,
@@ -552,6 +498,7 @@ def run_command(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
 
     terminal_pruned: Optional[bool] = None
@@ -706,7 +653,9 @@ def _teardown(name: str, s: SessionState, *, reason: str) -> None:
             pass
 
     try:
-        rt = ColabRuntime(s.url, s.token, kernel_id=s.kernel_id)
+        rt = ColabRuntime(
+            s.url, s.token, kernel_id=s.kernel_id, connect_timeout=kernel_connect_timeout(s)
+        )
         rt.stop(shutdown_kernel=True)
     except Exception:
         pass
@@ -745,3 +694,4 @@ def register(app: typer.Typer) -> None:
             "ignore_unknown_options": True,
         },
     )(run_command)
+

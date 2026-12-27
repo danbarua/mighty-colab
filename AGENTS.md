@@ -28,7 +28,18 @@ can be installed on one machine, so always invoke `mighty-colab`.
   mode of its directory is not changed:
   - `token.json`: the OAuth refresh token, access token and client secret;
   - `sessions.json`: session records, with each runtime proxy token
-    (`state.StateStore`);
+    (`state.StateStore`). The file also holds pending API runtime records,
+    under keys prefixed `pending-api-runtime:`; `StateStore.get` and
+    `StateStore.list` do not return them. `StateStore` and `SettingsStore`
+    write a temporary 0600 file in the same directory and rename it over
+    the original (`_LockedFileStore._write_data`), so a failed write keeps
+    the previous contents. An unparsable file is read as having no
+    records, with a WARNING, and the next write replaces it;
+  - `api-allocation-locks/<sha256 of the session name>.lock`: the lock that
+    `new` and `run --allocator api` hold while they allocate a session, and
+    that `stop` takes while it reads the session's records
+    (`StateStore.api_allocation_lock`). The directory is next to the file
+    that the `sessions.json` path resolves to;
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);
   - `keep-alive/<session>.log`: each keep-alive daemon's stderr;
@@ -143,6 +154,36 @@ global `--auth=oauth2|adc` flag (default `oauth2`).
   (googlecolab/google-colab-cli#144). Three idle CPU jobs kept their VMs for
   180 minutes with and without the daemon (`docs/job/chronology.md`,
   2026-10-06); GPU VMs have not been tested.
+- `new --allocator api` and `run --allocator api` allocate through the same
+  `ApiAllocator` (`commands/allocation.py`). Before the create request, the
+  runtime name is written to sessions.json as a pending API runtime record: a
+  `SessionState` with `api_runtime` set and an empty token, URL and endpoint,
+  under the key `pending-api-runtime:<session name>`.
+  - `StateStore.add` removes the pending record in the same write as the
+    session record for the same runtime. Until then, through the keep-alive
+    pre-flight, the pending record is the only local record of the runtime.
+  - A failed allocation removes the record when its runtime is confirmed
+    deleted. `remove_pending_api_runtime` takes the expected runtime and
+    keeps a record that names another one.
+  - A record is pending only when its key has the prefix and it has no
+    endpoint. `new`, `run` and `adopt` refuse session names with the prefix.
+  - The allocation holds `StateStore.api_allocation_lock(name)` from before
+    the pending record is written until the session record has the
+    keep-alive PID (`allocation.holding_api_allocation_lock`). While it is
+    held, `stop` releases no VM, deletes no runtime and exits 1 with reason
+    `allocation_in_progress`, so a pending record with a free lock belongs
+    to a process that has exited. Tunnel allocations take no lock.
+  - While a create operation runs, `runtimes.get` returns 404 and a delete
+    does nothing. `colab_api.delete_runtime_confirmed` deletes only when
+    `operations.list` has no unfinished create for the runtime; the
+    allocation cleanup waits up to 120 s for one, and `stop` exits 1 with
+    reason `api_runtime_create_in_progress` while one runs.
+  - `stop -s <name>` deletes the runtime of a record that remains, and
+    `sessions` lists such records.
+- The session record of an API allocation (`new`, `run` or `job apply`)
+  stores `api_runtime`. Every `ColabRuntime` takes
+  `connect_timeout=runtime.kernel_connect_timeout(s)`, which is 60 s for such
+  a session and the client's 10 s default otherwise.
 - Do not use the `colab.pa.googleapis.com` `RuntimeService/KeepAliveAssignment`
   RPC. It requires the caller to be a `serviceusage` consumer of Colab's
   internal project `1014160490159`, which ordinary accounts are not, so it

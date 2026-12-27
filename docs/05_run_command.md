@@ -1,5 +1,7 @@
 ---
 log:
+2026-12-26: `run` accepts `--allocator api`, which allocates the VM through the Colab API's create_runtime and records a pending API runtime record in sessions.json before the create request (issue #100; see `docs/01_session_management.md` section 1a). With `--allocator api`, `run`, and every later command on a session kept with `--keep`, waits up to 60 s for the kernel websocket to open instead of 10 s (issue #102).
+
 2026-09-13: A proxy 401/404 during `run` preflight now uses guarded assignment reconciliation instead of unconditionally pruning local state. JSON reports `session_lost` only for confirmed absence and `session_access_failed` when the assignment remains or the server check is inconclusive. With `--keep`, the finalizer skips persistence after confirmed pruning and otherwise re-reads the refreshed `SessionState` before clearing `running`, preventing stale credentials from being restored. Default `run` still performs its documented one-shot teardown; retention assertions therefore exercise `run --keep`. The shared refresh path was live-verified through `exec` on a real CPU assignment; `run --keep` final-store behavior is covered with known-answer state tests.
 
 2026-08-12: Added an opt-in import pre-flight (`--preflight-check`), and `--output-log <directory>` unique-per-run filenames for `exec-async` -- see `docs/02_execution_and_interactive.md`'s 2026-08-12 entry for the full combined writeup of both fixes (this file covers the `run`-side half). New `src/colab_cli/import_check.py` module, `check_imports()`. Shipped always-on first, then flipped to opt-in the same day after live-testing surfaced that it hard-blocked `import torch` at module scope -- the exact GPU shebang workflow this doc demonstrates -- on any machine where torch isn't in the CLI's own local environment, even though torch is preinstalled on every real Colab runtime. The check genuinely cannot tell "missing everywhere" apart from "missing only l…
@@ -38,6 +40,7 @@ colab run [OPTIONS] SCRIPT [SCRIPT_ARGS]...
 | `--keep` | bool | False | Do **not** stop the session after the script finishes. |
 | `--timeout` | float | 30.0 | Timeout in seconds for code execution to prevent hanging on silent tasks. |
 | `--preflight-check` | bool | False | Opt in to a local import check before a VM is allocated (see "Import pre-flight" below). Off by default. |
+| `--allocator` | `tunnel` or `api` | `tunnel` | How to allocate the VM: `/tun/m/assign`, or the Colab API's create_runtime. `api` needs a quota project. See `docs/01_session_management.md` section 1a. |
 
 ### Shebang usage
 With `--keep` and `--gpu` baked into the shebang line, an entire one-file workload becomes:
@@ -111,7 +114,7 @@ anything GPU-specific.
 
 ## Behavior
 
-1. **Allocate**: Creates a fresh session (mirrors `colab new` end-to-end: `assign` → keep-alive pre-flight → spawn keep-alive daemon → persist `SessionState`). With `--no-keepalive` there is no pre-flight and no daemon, and the session records `keep_alive_disabled`. Session name defaults to `run-<6 hex>`.
+1. **Allocate**: Creates a fresh session (mirrors `colab new` end-to-end: `assign` → keep-alive pre-flight → spawn keep-alive daemon → persist `SessionState`). With `--no-keepalive` there is no pre-flight and no daemon, and the session records `keep_alive_disabled`. Session name defaults to `run-<6 hex>`. With `--allocator api` the VM is allocated through the Colab API, and the kernel websocket gets up to 60 s to open. While another `new` or `run --allocator api` is allocating the same session name, `run` exits 1 with reason `allocation_in_progress` before any request.
 2. **Execute**: Reads the script file. Prepends a deterministic prelude (`_build_script_prelude()`, `commands/execution.py` -- shared with `exec -f`, see `docs/02_execution_and_interactive.md`) that re-sets `sys.argv`, `__name__`, and `__file__` so the script body sees the same execution context as `python script.py arg1 arg2`:
    ```python
    import sys

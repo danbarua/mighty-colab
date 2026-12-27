@@ -26,9 +26,11 @@ from colab_cli.colab_api import (
     ColabApiClient,
     ColabApiError,
     QuotaProjectMissing,
+    delete_runtime_confirmed,
+    release_api_runtime,
     resolve_quota_project,
 )
-from colab_cli.job.models import RetryClass
+from colab_cli.job.models import Cleanup, RetryClass
 from colab_cli.state import Settings
 
 PROXY_URL = "https://8080-m-s-test-endpoint-c.us-central1.prod.r.colab.dev"
@@ -74,6 +76,14 @@ def _listed(endpoint="m-s-test-endpoint", url=PROXY_URL, accelerator=Accelerator
         accelerator=accelerator,
         runtime_proxy_info=SimpleNamespace(url=url, token="FAKE-LISTED-TOKEN"),
     )
+
+
+# An `operations.list` page with no operations: no create is unfinished.
+_NO_OPERATIONS = _response(200, {"operations": []})
+
+
+def _operation(name, runtime, done):
+    return {"name": name, "metadata": {"@type": "x", "runtime": runtime}, "done": done}
 
 
 def _api(responses, quota_project="test-quota-project"):
@@ -319,6 +329,7 @@ def test_a_runtime_missing_from_the_tunnel_listing_is_deleted_and_reported():
         [
             _response(200, SPECS),
             _response(200, {"name": "operations/op-1", "done": True, "response": _runtime()}),
+            _NO_OPERATIONS,
             _response(200, {}),
             _response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}}),
         ],
@@ -341,6 +352,7 @@ def test_a_create_that_fails_after_the_request_deletes_the_runtime_it_named():
         [
             _response(200, SPECS),
             requests.exceptions.ReadTimeout("stalled create"),
+            _NO_OPERATIONS,
             _response(200, {}),
             _response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}}),
         ],
@@ -398,6 +410,7 @@ def test_a_runtime_that_still_exists_after_its_delete_is_reported_as_possibly_bi
         [
             _response(200, SPECS),
             requests.exceptions.ReadTimeout("stalled create"),
+            _NO_OPERATIONS,
             _response(200, {}),
             _response(200, _runtime()),
         ],
@@ -412,3 +425,155 @@ def test_a_runtime_that_still_exists_after_its_delete_is_reported_as_possibly_bi
     assert [c.args[0] for c in session.request.call_args_list[-2:]] == ["DELETE", "GET"]
     assert exc.value.api_runtime.startswith("runtimes/mc-")
     assert exc.value.api_runtime_deleted is False
+
+
+
+# -- unfinished create operations ---------------------------------------------
+
+
+def test_unfinished_create_operation_reads_every_page_and_matches_the_runtime_name():
+    api, session = _api(
+        [
+            _response(200, {
+                "operations": [
+                    _operation("operations/op-other", "runtimes/mc-other", False),
+                    _operation("operations/op-done", "runtimes/mc-abc", True),
+                ],
+                "nextPageToken": "page-2",
+            }),
+            _response(200, {"operations": [_operation("operations/op-running", "runtimes/mc-abc", False)]}),
+        ]
+    )
+
+    assert api.unfinished_create_operation("runtimes/mc-abc") == "operations/op-running"
+    first, second = session.request.call_args_list
+    assert first.args[:2] == ("GET", f"{API_BASE}/operations") and first.kwargs["params"] == {}
+    assert second.kwargs["params"] == {"pageToken": "page-2"}
+
+
+def test_unfinished_create_operation_is_none_when_every_create_of_the_runtime_is_done():
+    api, _ = _api([_response(200, {"operations": [_operation("operations/op-done", "runtimes/mc-abc", True)]})])
+
+    assert api.unfinished_create_operation("runtimes/mc-abc") is None
+
+
+def test_a_repeated_operations_page_token_raises_instead_of_looping():
+    page = {"operations": [], "nextPageToken": "same"}
+    api, _ = _api([_response(200, page), _response(200, page)])
+
+    with pytest.raises(ColabApiError) as exc:
+        api.unfinished_create_operation("runtimes/mc-abc")
+
+    assert "same" in str(exc.value)
+
+
+def test_a_runtime_whose_create_is_unfinished_is_not_deleted_and_not_confirmed_absent():
+    api, session = _api([_response(200, {"operations": [_operation("operations/op-1", "runtimes/mc-abc", False)]})])
+
+    problem = delete_runtime_confirmed(api, "runtimes/mc-abc")
+
+    assert problem.create_operation == "operations/op-1"
+    assert [c.args[0] for c in session.request.call_args_list] == ["GET"]
+
+
+def test_release_api_runtime_confirms_the_delete():
+    api, _ = _api([_NO_OPERATIONS, _response(200, {}), _response(200, _runtime())])
+
+    cleanup, detail = release_api_runtime(api, "runtimes/mc-abc")
+
+    assert cleanup is Cleanup.FAILED
+    assert "still exists after its delete" in detail
+
+
+def _unfinished_then_done(unfinished_reads, *, after_create=None):
+    """A request handler: the create of runtimes/<id> is unfinished for
+    `unfinished_reads` operations.list reads, then done."""
+    reads = {"operations": 0}
+
+    def handle(method, url, **kwargs):
+        if url.endswith("/runtimespecs"):
+            return _response(200, SPECS)
+        if method == "POST":
+            raise after_create or requests.exceptions.ReadTimeout("stalled create")
+        if url.endswith("/operations"):
+            reads["operations"] += 1
+            done = reads["operations"] > unfinished_reads
+            runtime = handle.runtime
+            return _response(200, {"operations": [_operation("operations/op-1", runtime, done)]})
+        if method == "DELETE":
+            return _response(200, {})
+        return _response(404, {"error": {"code": 404, "status": "NOT_FOUND", "message": "gone"}})
+
+    handle.reads = reads
+    return handle
+
+
+def _allocator_with_handler(handler):
+    session = MagicMock()
+    session.request.side_effect = handler
+    api = ColabApiClient(session, "test-quota-project", poll_interval=0)
+    tunnel = MagicMock()
+    tunnel.list_assignments.return_value = []
+    return ApiAllocator(api), session, tunnel
+
+
+def test_the_allocator_cleanup_waits_for_an_unfinished_create_then_deletes_and_confirms():
+    handler = _unfinished_then_done(2)
+    allocator, session, tunnel = _allocator_with_handler(handler)
+    waits = []
+
+    def requested(name):
+        handler.runtime = name
+
+    with pytest.raises(requests.exceptions.ReadTimeout) as exc:
+        allocator.assign(
+            tunnel, variant=Variant.GPU, accelerator=Accelerator.L4, shape=Shape.STANDARD,
+            read_timeout=30.0, on_requested=requested, on_cleanup_wait=waits.append,
+        )
+
+    assert exc.value.api_runtime_deleted is True
+    runtime_url = f"{API_BASE}/{handler.runtime}"
+    operations_url = f"{API_BASE}/operations"
+    assert [c.args[:2] for c in session.request.call_args_list[-5:]] == [
+        ("GET", operations_url),
+        ("GET", operations_url),
+        ("GET", operations_url),
+        ("DELETE", runtime_url),
+        ("GET", runtime_url),
+    ]
+    assert len(waits) == 1 and "operations/op-1" in waits[0]
+
+
+def test_the_allocator_cleanup_reports_an_unconfirmed_deletion_when_the_create_does_not_finish(monkeypatch):
+    monkeypatch.setattr("colab_cli.colab_api.CLEANUP_CREATE_WAIT_SECONDS", 0.05)
+    handler = _unfinished_then_done(10**9)
+    allocator, session, tunnel = _allocator_with_handler(handler)
+
+    with pytest.raises(requests.exceptions.ReadTimeout) as exc:
+        allocator.assign(
+            tunnel, variant=Variant.GPU, accelerator=Accelerator.L4, shape=Shape.STANDARD,
+            read_timeout=30.0, on_requested=lambda name: setattr(handler, "runtime", name),
+        )
+
+    assert exc.value.api_runtime_deleted is False
+    assert "DELETE" not in [c.args[0] for c in session.request.call_args_list]
+
+
+def test_an_interrupt_during_the_cleanup_wait_propagates_without_a_delete():
+    handler = _unfinished_then_done(10**9)
+    reads = handler.reads
+
+    def interrupting(method, url, **kwargs):
+        if url.endswith("/operations") and reads["operations"] >= 1:
+            raise KeyboardInterrupt()
+        return handler(method, url, **kwargs)
+
+    allocator, session, tunnel = _allocator_with_handler(interrupting)
+
+    with pytest.raises(KeyboardInterrupt):
+        allocator.assign(
+            tunnel, variant=Variant.GPU, accelerator=Accelerator.L4, shape=Shape.STANDARD,
+            read_timeout=30.0, on_requested=lambda name: setattr(handler, "runtime", name),
+        )
+
+    assert "DELETE" not in [c.args[0] for c in session.request.call_args_list]
