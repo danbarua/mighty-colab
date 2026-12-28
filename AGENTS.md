@@ -35,10 +35,10 @@ can be installed on one machine, so always invoke `mighty-colab`.
     the original (`_LockedFileStore._write_data`), so a failed write keeps
     the previous contents. An unparsable file is read as having no
     records, with a WARNING, and the next write replaces it;
-  - `api-allocation-locks/<sha256 of the session name>.lock`: the lock that
-    `new` and `run --allocator api` hold while they allocate a session, and
-    that `stop` takes while it reads the session's records
-    (`StateStore.api_allocation_lock`). The directory is next to the file
+  - `api-allocation-locks/<sha256 of the resolved sessions.json path and the
+    session name>.lock`: the lock that `new` and `run --allocator api` hold
+    while they allocate a session, and that `stop` takes while it reads the
+    session's records (`StateStore.api_allocation_lock`). The directory is next to the file
     that the `sessions.json` path resolves to;
   - `settings.json`: settings;
   - `history/*.jsonl`: structured events (`history.HistoryLogger`);

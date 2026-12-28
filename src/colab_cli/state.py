@@ -399,14 +399,14 @@ class StateStore(_LockedFileStore):
         The lock file is in the `api-allocation-locks` directory next to the
         file that the store path resolves to. A symlinked store file and its
         target therefore give the same lock file. The lock file's name is the
-        SHA-256 of the session name, so every session name gives a valid file
-        name. The operating system releases the lock when the holding process
-        exits.
+        SHA-256 of the resolved store path and the session name, so two store
+        files in one directory have separate locks, and every session name
+        gives a valid file name. The operating system releases the lock when
+        the holding process exits.
         """
-        digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
-        path = os.path.join(
-            os.path.dirname(os.path.realpath(self.path)), "api-allocation-locks", f"{digest}.lock"
-        )
+        store_file = os.path.realpath(self.path)
+        digest = hashlib.sha256(f"{store_file}\0{name}".encode("utf-8")).hexdigest()
+        path = os.path.join(os.path.dirname(store_file), "api-allocation-locks", f"{digest}.lock")
         return filelock.FileLock(path, is_singleton=False)
 
     def list(self) -> Dict[str, SessionState]:

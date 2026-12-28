@@ -1163,7 +1163,16 @@ def test_a_symlinked_store_file_and_its_target_share_one_api_allocation_lock(tmp
         assert _lock_is_held(through_link)
 
 
-def test_the_api_allocation_lock_file_is_next_to_the_store_and_named_by_a_hash_of_the_session(tmp_path):
+def test_two_store_files_in_one_directory_have_separate_api_allocation_locks_for_one_session_name(tmp_path):
+    first = StateStore(str(tmp_path / "a.json"))
+    second = StateStore(str(tmp_path / "b.json"))
+
+    assert first.api_allocation_lock("s").lock_file != second.api_allocation_lock("s").lock_file
+    with _another_process_allocating(first):
+        assert not _lock_is_held(second)
+
+
+def test_the_api_allocation_lock_file_is_next_to_the_store_and_named_by_a_hash(tmp_path):
     store = StateStore(str(tmp_path / "sessions.json"))
 
     a, b = store.api_allocation_lock("a/../b c"), store.api_allocation_lock("other")
