@@ -212,11 +212,27 @@ class SessionInfo(BaseModel):
     keep_alive_retention_risk: Optional[str] = None
 
 
+class PendingApiRuntimeInfo(BaseModel):
+    """A Colab API runtime that `new` or `run --allocator api` recorded before
+    its create request and that has no session record. The runtime may still
+    exist; `stop -s <name>` deletes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    api_runtime: str
+    accelerator: str
+    variant: str
+    machine_shape: str
+
+
 class SessionListEnvelope(EnvelopeBase):
     """`sessions --json`, and `status --json` with no `-s` (the two
     commands' list-all output is structurally identical)."""
 
     sessions: List[SessionInfo]
+    # `sessions --json` only; omitted when there are none.
+    pending_api_runtimes: Optional[List[PendingApiRuntimeInfo]] = None
 
 
 class StatusSingleEnvelope(EnvelopeBase):

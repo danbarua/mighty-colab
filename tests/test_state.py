@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import errno
+import json
 import multiprocessing
 import os
+import stat
+
 import pytest
 import tempfile
 import threading
@@ -408,3 +412,134 @@ def test_a_store_in_a_directory_that_does_not_exist_yet_creates_it(tmp_path, sto
 
     assert path.parent.is_dir()
     assert store.path == str(path)
+
+
+# -- atomic writes ------------------------------------------------------------
+
+
+class _WritesFail:
+    """A file object whose `write` raises ENOSPC, as on a full disk. Every
+    other method is the wrapped file's."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def write(self, data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._inner.close()
+
+
+def _state_warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == "colab_cli.state" and r.levelname == "WARNING"]
+
+
+def _temporary_files(directory):
+    return [name for name in os.listdir(directory) if name.endswith(".tmp")]
+
+
+def test_a_write_that_fails_on_a_full_disk_keeps_the_previous_sessions_file(tmp_path, monkeypatch):
+    path = str(tmp_path / "sessions.json")
+    store = StateStore(path)
+    kept = SessionState(name="kept", token="t", url="u", endpoint="m-s-kept")
+    store.add(kept)
+    before = (tmp_path / "sessions.json").read_text()
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: _WritesFail(real_fdopen(fd, *a, **k)))
+
+    with pytest.raises(OSError) as raised:
+        store.add(SessionState(name="new", token="t", url="u", endpoint="m-s-new"))
+    monkeypatch.undo()
+
+    assert raised.value.errno == errno.ENOSPC
+    assert (tmp_path / "sessions.json").read_text() == before
+    assert StateStore(path).list() == {"kept": kept}
+    assert _temporary_files(tmp_path) == []
+
+
+def test_a_failed_rename_keeps_the_previous_sessions_file_and_deletes_the_temporary_file(tmp_path, monkeypatch):
+    path = str(tmp_path / "sessions.json")
+    store = StateStore(path)
+    store.add(SessionState(name="kept", token="t", url="u", endpoint="m-s-kept"))
+    before = (tmp_path / "sessions.json").read_text()
+
+    def fail(src, dst):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError):
+        store.add(SessionState(name="new", token="t", url="u", endpoint="m-s-new"))
+    monkeypatch.undo()
+
+    assert (tmp_path / "sessions.json").read_text() == before
+    assert _temporary_files(tmp_path) == []
+
+
+def test_a_write_leaves_a_0600_sessions_file_and_no_temporary_file(tmp_path):
+    path = tmp_path / "sessions.json"
+    store = StateStore(str(path))
+
+    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s"))
+    store.add(SessionState(name="s2", token="t", url="u", endpoint="m-s2"))
+
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert _temporary_files(tmp_path) == []
+    assert list(StateStore(str(path)).list()) == ["s", "s2"]
+
+
+def test_a_write_through_a_symlinked_sessions_file_keeps_the_symlink(tmp_path):
+    (tmp_path / "real").mkdir()
+    target = tmp_path / "real" / "sessions.json"
+    target.write_text("{}")
+    link = tmp_path / "sessions.json"
+    link.symlink_to(target)
+    store = StateStore(str(link))
+
+    store.add(SessionState(name="s", token="t", url="u", endpoint="m-s"))
+
+    assert link.is_symlink()
+    assert "m-s" in target.read_text()
+
+
+def test_settings_save_replaces_the_file_in_one_rename(tmp_path, monkeypatch):
+    path = str(tmp_path / "settings.json")
+    store = SettingsStore(path)
+    store.save(Settings(quota_project="before"))
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: _WritesFail(real_fdopen(fd, *a, **k)))
+
+    with pytest.raises(OSError):
+        store.save(Settings(quota_project="after"))
+    monkeypatch.undo()
+
+    assert SettingsStore(path).load().quota_project == "before"
+
+
+def test_an_unparsable_sessions_file_is_logged_with_its_path_and_the_parse_error(tmp_path, caplog):
+    path = tmp_path / "sessions.json"
+    path.write_text("{not json")
+
+    with caplog.at_level("WARNING", logger="colab_cli.state"):
+        assert StateStore(str(path)).list() == {}
+
+    [warning] = _state_warnings(caplog)
+    assert str(path) in warning and "JSONDecodeError" in warning
+
+
+def test_an_invalid_session_record_is_logged_by_field_without_its_value(tmp_path, caplog):
+    path = tmp_path / "sessions.json"
+    path.write_text(json.dumps({"s": {"name": "s", "token": {"FAKE-SECRET-TOKEN": 1}, "url": "u", "endpoint": "e"}}))
+
+    with caplog.at_level("WARNING", logger="colab_cli.state"):
+        assert StateStore(str(path)).list() == {}
+
+    [warning] = _state_warnings(caplog)
+    assert "ValidationError" in warning and "token" in warning
+    assert "FAKE-SECRET-TOKEN" not in caplog.text

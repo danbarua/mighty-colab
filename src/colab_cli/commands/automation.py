@@ -21,7 +21,7 @@ import typer
 from rich.console import Console
 from typing_extensions import Annotated
 
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 from colab_cli.contents import ContentsClient
 from colab_cli.auth import get_credentials
 from colab_cli.utils import get_status_code, render_display_data
@@ -71,6 +71,7 @@ def run_automation(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
 
     def drivefs_hook(deserialize_msg, wsclient):
@@ -346,6 +347,7 @@ def reinstall(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
     try:
         runtime.restart()

@@ -62,7 +62,7 @@ def test_stop_json_success(mock_common_state, capsys):
     assert envelope["status"] == "ok"
     assert envelope["session"] == "s1"
     assert "reason" not in envelope
-    mock_common_state.store.remove.assert_called_once_with("s1")
+    mock_common_state.store.remove.assert_called_once_with("s1", endpoint="ep-1")
 
 
 def test_stop_json_unassign_failure_emits_error_envelope(mock_common_state, capsys):

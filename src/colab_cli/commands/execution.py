@@ -36,7 +36,7 @@ from colab_cli.common import (
 )
 from colab_cli.common import _exit_code_from_outputs
 from colab_cli.envelopes import EnvelopeBase, ExecAsyncStarted, ExecEnvelope
-from colab_cli.runtime import ColabRuntime
+from colab_cli.runtime import ColabRuntime, kernel_connect_timeout
 from colab_cli.utils import (
     get_status_code,
     handle_image,
@@ -387,6 +387,7 @@ def exec_command(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
     try:
         # Ensure we are in /content which is the standard Colab working directory
@@ -843,6 +844,7 @@ def repl(
         session_id=s.session_id,
         on_kernel_started=on_started,
         on_session_started=on_sess_started,
+        connect_timeout=kernel_connect_timeout(s),
     )
     try:
         # Ensure we are in /content which is the standard Colab working directory

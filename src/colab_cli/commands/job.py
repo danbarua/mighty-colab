@@ -41,7 +41,7 @@ from typing import Any, Dict, List, Optional
 import typer
 from typing_extensions import Annotated
 
-from enum import Enum
+from colab_cli.colab_api import Allocator
 from colab_cli.commands.options import AssignTimeoutOption, DEFAULT_ASSIGN_TIMEOUT
 from colab_cli.common import build_envelope, emit_json
 from colab_cli.envelopes import (
@@ -144,13 +144,6 @@ def _store() -> JobStore:
 def _new_job_id(name: str) -> str:
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"{name}-{stamp}-{uuid.uuid4().hex[:6]}"
-
-
-class Allocator(str, Enum):
-    """How `job apply` allocates its VM."""
-
-    TUNNEL = "tunnel"  # /tun/m/assign, the endpoint the Colab web UI uses
-    API = "api"  # the Colab API, colaboratory.googleapis.com
 
 
 def spawn_apply_async(
@@ -768,8 +761,7 @@ def apply(
             expired,
         )
 
-    from colab_cli.job.orchestrator import KERNEL_CONNECT_TIMEOUT
-    from colab_cli.runtime import ColabRuntime
+    from colab_cli.runtime import KERNEL_CONNECT_TIMEOUT, ColabRuntime
 
     try:
         claim = store.claim_apply(

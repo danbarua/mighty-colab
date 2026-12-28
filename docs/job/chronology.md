@@ -9,6 +9,24 @@ request and `issue #N` an issue in `danbarua/mighty-colab`.
 The other documents in `docs/job/` describe the current system. This one
 records what changed and what each claim rests on.
 
+### 2026-12-26: A runtime deleted before its create finishes appears afterwards
+
+A live probe on a CPU runtime sent a create request and, while its operation was running, read and deleted the runtime:
+
+| Time after the create request | Request | Result |
+|---|---|---|
+| 0.28 s | `POST /v1beta/runtimes` | operation not done |
+| 0.28 s | `runtimes.get` | 404 |
+| 0.73 s | `runtimes.delete` with `allowMissing` | no error |
+| 0.73 s | `runtimes.get` | 404 |
+| 3.12 s | operation | done, no error |
+| 3.12 s to 9.54 s | `runtimes.get`, three times | the runtime exists |
+| 12.75 s | tunnel assignment listing | lists the runtime's VM |
+
+A delete followed by a 404 therefore did not show that a runtime was gone while its create was running. A second probe found that `operations.list` lists the running create operation, that each operation's `metadata.runtime` is the runtime name, and that a finished operation can still be read 60 s later. The API has no method to cancel an operation.
+
+`colab_api.delete_runtime_confirmed` now deletes a runtime only when `operations.list` has no unfinished create for it. The cleanup after a failed allocation (`ApiAllocator`, shared by `job apply`, `new` and `run`) waits up to 120 s for the create first. `release_api_runtime`, which `job destroy`, `job status --poll` and apply's cleanup use for a runtime with no endpoint, sent a delete without confirming it; it now confirms the delete and reports `cleanup: failed` while the create is unfinished. Evidence: PR #105 and the two recorded probes.
+
 ### 2026-12-26: A job's kernel client waits 60 s for the websocket
 
 PR #104. Three jobs failed in verify with `RuntimeError: Connection was lost` on 2026-12-22 to 2026-12-24 (issue #102). In each, the kernel websocket opened 14.9, 16.6 or 38.5 s after the kernel was created. The vendored kernel client waits 10 s (`REQUEST_TIMEOUT`) for the websocket and then continues without it, and the first execute then raised `Connection was lost`.
@@ -47,7 +65,7 @@ Live `job apply --allocator api` with L4 and A100, from 2026-12-22 14:01 to 2026
 - **Verify failures:** two L4 jobs failed in verify with `Connection was lost`, as in the CPU run above. Their websockets opened 16.6 s and 14.9 s after the kernel was created, both past the 10 s wait.
 - **Regions:** all three verify failures, the CPU one included, were on VMs in Asian regions (`ass1a1`, `ase1b1`, `ase1b1`). Seven API-created VMs in Asian regions passed verify, and so did both API-created VMs in US regions (`usw4b2`, `usw4a1`).
 
-Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`, and whether a runtime deleted before its create finished appears later. The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`.
+Not checked live: what the API answers to a repeated create with the same `runtimeId` and `requestId`. Whether a runtime deleted before its create finished appears later was checked on 2026-12-26: it does (see that entry). The code fetches the runtime on `ALREADY_EXISTS` after a repeat and confirms each deletion with `runtimes.get`.
 
 ### 2026-10-06: An envelope with fields this CLI does not define is readable
 

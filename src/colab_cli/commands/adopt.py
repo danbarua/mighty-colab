@@ -18,6 +18,7 @@ import typer
 from typing_extensions import Annotated
 
 from colab_cli.client import ColabRequestError
+from colab_cli.commands.allocation import exit_if_reserved_session_name
 from colab_cli.commands.session import (
     _is_scope_error,
     _record_keep_alive_failure,
@@ -312,6 +313,7 @@ def adopt(
         )
         raise typer.Exit(code=2)
 
+    exit_if_reserved_session_name("adopt", name or endpoint)
     _adopt_endpoint(endpoint, name, keep_alive)
 
 
