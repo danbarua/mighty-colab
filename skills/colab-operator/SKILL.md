@@ -100,10 +100,12 @@ If `mighty-colab` is not installed, install it with
   means the credentials lack `userinfo.email`; log in again with the command
   above.
 - **`new` and `run` ping keep-alive once before they continue**, unless
-  `--no-keepalive` is given. A
-  missing-scope answer (403 `SCOPE_NOT_PERMITTED`) releases the new VM, so
-  nothing is left billing, and reports `auth_scope_missing` with the fix.
-  Follow that message instead of retrying.
+  `--no-keepalive` is given. A missing-scope answer (403
+  `SCOPE_NOT_PERMITTED`) releases the new VM and reports
+  `auth_scope_missing` with the fix. If that release fails, the message
+  names the VM and the command that tracks it: `adopt <ENDPOINT>`, or
+  `stop -s <name>` after `--allocator api`. Follow the message instead of
+  retrying.
 - **`mighty-colab auth` is not CLI authentication.** It injects GCP
   credentials into the VM's kernel, for BigQuery or GCS calls from notebook
   code. It does not fix a CLI 401 or 403.
@@ -119,11 +121,65 @@ If `mighty-colab` is not installed, install it with
 - Supported `--gpu`: `T4`, `L4`, `G4`, `H100`, `A100`. Supported `--tpu`:
   `v5e1`, `v6e1`.
 - **Gotcha**: an unrecognized `--gpu` value falls back to **A100** without a
-  warning. A 400 from `new` with an accelerator (`accelerator_rejected`)
-  means the account has no quota or entitlement for it: use `--gpu T4`, or
-  omit the flag for CPU. `mighty-colab usage` lists the GPUs and TPUs the
-  account may request.
+  warning, and an unrecognized `--tpu` value falls back to `v6e1`. A 400
+  from `new` with an accelerator (`accelerator_rejected`) means the account
+  has no quota or entitlement for it: use `--gpu T4`, or omit the flag for
+  CPU. `mighty-colab usage` lists the GPUs and TPUs the account may
+  request. With `--allocator api`, the `accelerator_rejected` message lists
+  the runtime specs the account is eligible for.
+- `--high-mem` requests a high-RAM machine shape (Colab Pro or Pro+). It is
+  ignored for L4 and TPU accelerators.
 - `--no-keepalive` starts no keep-alive daemon for the session.
+- `--assign-timeout SECONDS` (on `new`, `run` and `job apply`; default 30)
+  sets how long each allocation request waits for Colab's response. Raise
+  it when allocation fails with `ReadTimeout`.
+
+### Allocate through the Colab API (`--allocator api`)
+
+- `--allocator api` on `new`, `run` and `job apply` creates the VM with the
+  Colab API (`colaboratory.googleapis.com`) instead of the tunnel endpoint
+  that the Colab web UI uses (`--allocator tunnel`, the default). After the
+  allocation, the session or job works as with the tunnel.
+- Availability can differ between the two allocators: the tunnel has
+  returned HTTP 503 for every L4 and A100 request while the Colab API
+  allocated an L4. When a GPU allocation through the tunnel fails, try
+  `--allocator api`.
+- **Prerequisite**: a Google Cloud quota project with
+  `colaboratory.googleapis.com` enabled. The CLI reads it from the
+  `GOOGLE_CLOUD_QUOTA_PROJECT` environment variable, then from
+  `"quota_project"` in `~/.config/colab-cli/settings.json`. Without one, the
+  command exits 1 with reason `quota_project_missing` before it allocates
+  anything.
+- Before the create request, `new` and `run` record the runtime's name in
+  `sessions.json` as a pending record. When the allocation fails or is
+  interrupted, they delete the runtime and remove the record. Ctrl-C can
+  take up to 120 s, because a runtime cannot be deleted until its create
+  has finished. When the deletion cannot be confirmed, the record stays:
+  `sessions` lists it (`pending_api_runtimes` in `--json`), and
+  `stop -s <name>` deletes the runtime. Pass `-s`: `stop` without it does
+  not find a pending record.
+- Reasons to act on:
+
+  | reason | meaning | next step |
+  |---|---|---|
+  | `allocation_in_progress` | another `new` or `run --allocator api` is allocating this session name | retry after that command exits, or use another name |
+  | `pending_api_runtime_exists` | the name has a pending record | `stop -s <name>`, then retry |
+  | `api_runtime_create_in_progress` (`stop`) | Colab is still creating the runtime, so it cannot be deleted yet | retry `stop -s <name>` until it exits 0 |
+  | `api_runtime_delete_failed` (`stop`) | the deletion could not be confirmed; the record is kept | retry `stop -s <name>` |
+  | `quota_project_missing` | no quota project is configured | set `GOOGLE_CLOUD_QUOTA_PROJECT` |
+
+  `stop` on a pending record exits 0 with reason `api_runtime_deleted`.
+- `new`, `run` and `adopt` refuse session names that start with
+  `pending-api-runtime:` (`invalid_session_name`).
+- Commands on a session allocated this way wait up to 60 s for the kernel
+  websocket to open, instead of 10 s.
+- `job apply --allocator api` records the runtime as `api_runtime` in the
+  job envelope. A job whose `cleanup` is `failed` and that has an
+  `api_runtime` needs `mighty-colab job destroy <id>` again, after the
+  runtime's create has finished.
+- How the runtime is recorded and released:
+  https://github.com/danbarua/mighty-colab/blob/main/docs/01_session_management.md
+  (section 1a).
 
 ### Adopt orphaned sessions
 
@@ -192,6 +248,11 @@ If `mighty-colab` is not installed, install it with
   script's output.
 - It works as a shebang: `#!/usr/bin/env -S mighty-colab run --gpu T4`.
 - A script path that does not exist fails before a VM is allocated.
+- `--env KEY=VALUE` (repeatable) sets an environment variable in the remote
+  kernel. `--preflight-check` imports the script locally before it
+  allocates a VM, and exits 2 with `import_check_failed` when the import
+  fails. It is off by default, because packages preinstalled on Colab, such
+  as `torch`, may be missing locally.
 - The run stops when the local process ends. Use `job` for work that must
   outlive the call.
 
@@ -240,6 +301,9 @@ records the outcome in an envelope.
      is `wall_clock` + 600 s after launch; at the deadline, the run is
      cancelled and the VM released.
    - `--no-keepalive` starts no keep-alive daemon.
+   - `--allocator api` creates the VM through the Colab API (see "Allocate
+     through the Colab API"); `--assign-timeout SECONDS` sets the
+     allocation request timeout.
 4. **Wait**: `mighty-colab --auth=adc --json job status <id> --poll` waits
    until the job ends. A plain `job status <id>` answers at once. For a job
    whose `apply` died, `job status --poll` collects the result and releases
@@ -265,6 +329,23 @@ records the outcome in an envelope.
 delete. The full reference is
 https://github.com/danbarua/mighty-colab/blob/main/docs/job/usage.md and
 https://github.com/danbarua/mighty-colab/blob/main/docs/job/spec.md.
+
+### Move files
+
+- `mighty-colab upload -s <name> <local> <remote>` and
+  `mighty-colab download -s <name> <remote> <local>` copy one file.
+  `mighty-colab ls -s <name> [path]` lists a directory, and
+  `mighty-colab rm -s <name> <path>` deletes a file.
+- **These four commands take remote paths from the VM's root**, so write
+  `content/data/x.npy` or `/content/data/x.npy`; both name the same file.
+  A remote path without `content/` names a file outside `/content`.
+- `mighty-colab sync -s <name> <local file or directory> <dest>` sends one
+  gzip archive and replaces `<dest>`, which must be below `/content`
+  (`proj`, `content/proj` and `/content/proj` are the same). Files absent
+  from the source do not remain at `<dest>`. `.git` is left out;
+  `--git-aware` adds enough Git metadata for `git rev-parse HEAD` and
+  `git status` on the VM. `--timeout` (default 600 s) limits each upload
+  request and the extraction.
 
 ### Automate
 
@@ -311,14 +392,15 @@ https://github.com/danbarua/mighty-colab/blob/main/docs/job/spec.md.
 ## MCP Server
 
 `mighty-colab mcp` starts a stdio MCP server that exposes the CLI's
-non-interactive commands as tools, for a *different* MCP client (for
-example Claude Desktop). A tool whose command supports `--json` returns the
-envelope as structured content beside the text. Job records are resources:
-`job://<id>` (the envelope), `job://<id>/logs`, `job://<id>/files/<name>`,
-`jobs://`, `jobs://running` and `jobs://done`. A `job://<id>` subscription
-sends a notification when the workload leaves `pending` and when the job is
-done. Do not run `mighty-colab mcp` from a shell you are using: it waits on
-stdio and blocks the shell.
+non-interactive commands as tools, for a *different* MCP client (for example
+Claude Desktop). Each tool takes its command's options; for example, the
+`new` and `run` tools take `allocator`. A tool whose command supports
+`--json` returns the envelope as structured content beside the text. Job
+records are resources: `job://<id>` (the envelope), `job://<id>/logs`,
+`job://<id>/files/<name>`, `jobs://`, `jobs://running` and `jobs://done`. A
+`job://<id>` subscription sends a notification when the workload leaves
+`pending` and when the job is done. Do not run `mighty-colab mcp` from a
+shell you are using: it waits on stdio and blocks the shell.
 
 ## Safety
 
@@ -326,9 +408,10 @@ stdio and blocks the shell.
   bills. `run` without `--keep` releases its VM even when the script fails.
   A `job` releases its VM when it ends, unless `--leave-up` was given or an
   artifact upload failed (check `cleanup` in its envelope).
-- Local state lives under `~/.config/colab-cli/`: `sessions.json`,
-  `settings.json`, `history/*.jsonl` and `jobs/<job_id>/`. Do not edit it by
-  hand.
+- Local state lives under `~/.config/colab-cli/`: `sessions.json` (which
+  also holds pending API runtime records), `settings.json`,
+  `history/*.jsonl`, `jobs/<job_id>/` and `api-allocation-locks/`. Do not
+  edit it by hand.
 - **Isolate parallel or agent runs** with the global `--config <path>` flag
   (for example `mighty-colab --config /tmp/agent.json new -s work`). The
   keep-alive daemon and `job apply --async` receive `--auth` and `--config`
@@ -353,3 +436,9 @@ stdio and blocks the shell.
   their scopes; see Authentication.
 - **A job's `apply` was killed**: run `mighty-colab job status <id> --poll`;
   it collects the result and releases the VM when the run ends.
+- **A `new` or `run --allocator api` was interrupted or killed**: run
+  `mighty-colab sessions`. A pending record names a runtime that may still
+  exist; `mighty-colab stop -s <name>` deletes it.
+- **Allocation fails with `ReadTimeout`**: raise `--assign-timeout`. A GPU
+  allocation through the tunnel that fails with HTTP 503: try
+  `--allocator api`.
